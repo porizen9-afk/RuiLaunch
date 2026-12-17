@@ -18,6 +18,9 @@ raw = exe.read_bytes()
 header = int.from_bytes(raw[60:64], 'little')
 assert raw[:2] == b'MZ' and raw[header:header+6] == b'PE\0\0\x64\x86'
 assert raw[header+92:header+94] == b'\x02\x00', 'expected a native Windows GUI program'
+if target.endswith('-msvc'):
+    for vc in [b'vcruntime140.dll', b'vcruntime140_1.dll', b'msvcp140.dll']:
+        assert vc not in raw.lower(), 'unexpected dynamic Visual C++ dependency'
 digest = hashlib.sha256(raw).hexdigest()
 dest = out / 'RuiLaunch-Win64.zip'
 with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
@@ -29,7 +32,7 @@ with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=
         for f in sorted((root/src).rglob('*')):
             if f.is_file() and f.suffix in ('.rs','.svg','.ico','.rc','.ps1','.py','.yml'):
                 z.write(f, 'source/'+f.relative_to(root).as_posix())
-    for name in ['Cargo.toml','Cargo.lock','LICENSE','README.md','build.rs']:
+    for name in ['.cargo/config.toml','Cargo.toml','Cargo.lock','LICENSE','README.md','build.rs']:
         z.write(root/name,'source/'+name)
     for pkg in cargo['packages']:
         if not pkg['source']:

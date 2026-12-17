@@ -1,5 +1,9 @@
 # RuiLaunch 1.1 для Black Russia
 
+**[Скачать RuiLaunch для Windows x64 (ZIP)](https://github.com/porizen9-afk/RuiLaunch/releases/latest/download/RuiLaunch-Win64.zip)** · [Страница выпуска и SHA-256](https://github.com/porizen9-afk/RuiLaunch/releases/latest)
+
+Распакуйте RuiLaunch-Win64.zip, закройте MuMu и запустите RuiLaunch.exe. В меню оставьте «Авто» и нажмите «Оптимизировать и играть». Архивы GitHub с пометкой Source code содержат только исходники.
+
 Переносимая программа на Rust для Windows 10 22H2 и Windows 11 x64. Работает с уже установленным основным эмулятором MuMuPlayer № 0. Программа независима от NetEase и BlackHub Games. В архиве отсутствуют игра, аккаунты и эмулятор.
 
 ## Что изменилось в 1.1
@@ -40,7 +44,7 @@ RuiLaunch объединяет параметры в один вызов MuMuMan
     cargo test --locked
     cargo build --locked --release
 
-Файл появится в target\release\RuiLaunch.exe. В GitHub Actions используется MSVC с компилятором ресурсов Windows SDK. Переменная RUIC_RC указывает на rc.exe для встраивания иконки. Без этой переменной локальная сборка MSVC работает без иконки. Для варианта GNU с иконкой нужен windres с препроцессором cpp.
+Файл появится в target\release\RuiLaunch.exe. В версии 1.1.1 библиотеки выполнения Visual C++ встроены в EXE. В GitHub Actions используется MSVC с компилятором ресурсов Windows SDK. Переменная RUIC_RC указывает на rc.exe для встраивания иконки. Без этой переменной локальная сборка MSVC работает без иконки. Для варианта GNU с иконкой нужен windres с препроцессором cpp.
 
 Проверки командного интерфейса используют имитацию ответов MuMu. Тесты времени кадров используют синтетические временные ряды. Скрипт scripts/test-windows.ps1 проверяет запуск окна, блокировку второй копии и 30 замеров Windows. Реальные MuMu, ноутбук и игровая сессия требуют отдельной проверки.
 
