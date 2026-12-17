@@ -1,0 +1,5 @@
+/target/
+/dist/
+/qa-results/
+__pycache__/
+.env

@@ -1,0 +1,507 @@
+//! The only interface to the emulator is MuMuManager. No direct writes to VM files.
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+pub const BLACK: &str = "com.launcher.brgame";
+pub const PLAY: &str = "com.android.vending";
+pub type Res<T> = Result<T, String>;
+type Values = BTreeMap<String, String>;
+const FPS: &str = "max_frame_rate";
+const CPU: &str = "performance_cpu.custom";
+const RAM: &str = "performance_mem.custom";
+const PERF: &str = "performance_mode";
+const MODE: &str = "resolution_mode";
+const W: &str = "resolution_width.custom";
+const H: &str = "resolution_height.custom";
+const DPI: &str = "resolution_dpi.custom";
+const KEYS: [&str; 8] = [FPS, CPU, RAM, PERF, W, H, DPI, MODE];
+
+#[derive(Debug, Clone, Copy)]
+pub struct Profile {
+    pub fps: u32,
+    pub cores: u32,
+    pub gb: u32,
+    pub w: u32,
+    pub h: u32,
+    pub dpi: u32,
+}
+#[derive(Copy, Clone, PartialEq, Debug)]
+pub enum Mode {
+    Auto,
+    Steady,
+    Fast,
+}
+impl Mode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Steady,
+            Self::Steady => Self::Fast,
+            Self::Fast => Self::Auto,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто",
+            Self::Steady => "Ровный",
+            Self::Fast => "720p",
+        }
+    }
+}
+/// Choose a cadence near the stated floor of 40 frames/sec. This is a cap, not measured FPS.
+pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Profile {
+    let low = ram_mb < 6100;
+    let actual = if (48..=500).contains(&hz) { hz } else { 60 };
+    let stable = (actual as f64 / ((actual as f64 / 40.0).round().max(2.0))).round() as u32;
+    let stable = stable.clamp(30, 48);
+    let fps = match mode {
+        Mode::Steady => stable,
+        Mode::Fast => 60,
+
+        Mode::Auto => 60,
+    };
+    let (w, h, dpi) = if mode == Mode::Steady || (mode == Mode::Auto && (ram_mb < 8900 || battery))
+    {
+        (960, 540, 180)
+    } else {
+        (1280, 720, 240)
+    };
+    Profile {
+        fps,
+        cores: if cores >= 6 && !low { 4 } else { 2 },
+        gb: if low {
+            2
+        } else if ram_mb >= 11500 {
+            4
+        } else {
+            3
+        },
+        w,
+        h,
+        dpi,
+    }
+}
+pub trait Manager {
+    fn call(&self, args: &[&str]) -> Res<Value>;
+    fn optimize_new_vm(&self, _pid: u32) -> bool {
+        false
+    }
+}
+fn scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
+        Value::Object(m) => m.get("value").and_then(scalar),
+        _ => None,
+    }
+}
+fn field(v: &Value, k: &str) -> Option<String> {
+    scalar(v.get(k)?)
+}
+fn flag(v: &Value, k: &str) -> Option<bool> {
+    match field(v, k)?.as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+pub fn parse(raw: &[u8]) -> Res<Value> {
+    let unicode;
+    let s = if raw.starts_with(&[0xff, 0xfe]) {
+        unicode = String::from_utf16_lossy(
+            &raw[2..]
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect::<Vec<_>>(),
+        );
+        std::borrow::Cow::Borrowed(unicode.as_str())
+    } else {
+        String::from_utf8_lossy(raw)
+    };
+    let s = s.trim().trim_start_matches('\u{feff}');
+    if s.is_empty() {
+        return Ok(Value::Null);
+    }
+    // Some releases add a banner before the JSON.
+    let start = s
+        .find(['{', '['])
+        .ok_or("MuMuManager не вернул JSON. Проверьте версию MuMu.")?;
+    let data: Value = serde_json::from_str(s[start..].trim())
+        .map_err(|_| "Не удалось прочитать ответ MuMuManager.")?;
+    let mut v = &data;
+    for _ in 0..5 {
+        for k in ["error_code", "errcode", "err_code"] {
+            if let Some(c) = field(v, k) {
+                if c != "0" {
+                    return Err(format!("MuMu вернул ошибку {c}. Проверьте экземпляр № 0."));
+                }
+            }
+        }
+        let next = v
+            .get("0")
+            .or_else(|| v.get("data"))
+            .or_else(|| v.get("result").filter(|x| x.is_object()))
+            .or_else(|| v.get("settings"))
+            .or_else(|| {
+                v.as_array()
+                    .filter(|a| a.len() == 1)
+                    .and_then(|a| a.first())
+            });
+        match next {
+            Some(child) => v = child,
+            None => break,
+        }
+    }
+    Ok(v.clone())
+}
+fn sane(k: &str, s: &str) -> bool {
+    if k == MODE || k == PERF {
+        return !s.is_empty()
+            && s.len() < 40
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    }
+    s.len() < 24
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.parse::<f64>().is_ok_and(|n| (0.0..=32768.).contains(&n))
+}
+fn read(m: &impl Manager) -> Res<Values> {
+    let v = m.call(&["setting", "-v", "0", "-aw"])?;
+    let mut out = Values::new();
+    for k in KEYS {
+        if let Some(val) = field(&v, k).filter(|s| sane(k, s)) {
+            out.insert(k.into(), val);
+        }
+    }
+    if !out.contains_key(FPS) {
+        return Err("MuMu не отдал текущий лимит FPS. Настройки не изменены.".into());
+    }
+    Ok(out)
+}
+fn same(a: &str, b: &str) -> bool {
+    a == b || matches!((a.parse::<f64>(),b.parse::<f64>()),(Ok(x),Ok(y)) if (x-y).abs()<0.0001)
+}
+fn matches(v: &Values, desired: &Values) -> bool {
+    desired
+        .iter()
+        .all(|(k, y)| v.get(k).is_some_and(|x| same(x, y)))
+}
+fn write_checked(m: &impl Manager, keys: &Values) -> Res<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["setting", "-v", "0"];
+    for k in KEYS {
+        if let Some(val) = keys.get(k) {
+            args.extend(["-k", k, "-val", val]);
+        }
+    }
+    let sent = m.call(&args);
+    // Always check actual state, including partial writes and versions with
+    // plain-text acknowledgments. Never start the VM with partial settings.
+    if matches(&read(m)?, keys) {
+        Ok(())
+    } else {
+        sent?;
+        Err("MuMu не подтвердил новые значения.".into())
+    }
+}
+fn info(m: &impl Manager) -> Res<Value> {
+    let v = m.call(&["info", "-v", "0"])?;
+    if field(&v, "index").is_some_and(|id| id != "0") || flag(&v, "is_process_started").is_none() {
+        return Err("Не найден основной эмулятор MuMu № 0. Запустите его один раз.".into());
+    }
+    Ok(v)
+}
+fn stopped(m: &impl Manager) -> Res<()> {
+    if flag(&info(m)?, "is_process_started") != Some(false) {
+        return Err("Закройте MuMu и повторите. Принудительной остановки не будет.".into());
+    }
+    Ok(())
+}
+pub struct Store {
+    pub file: PathBuf,
+    pub identity: String,
+}
+fn snapshot(file: &Path, identity: &str) -> Res<Values> {
+    let raw = fs::read(file).map_err(|_| "Резервная копия профиля не найдена.")?;
+    let data: Value = serde_json::from_slice(&raw).map_err(|_| "Резервная копия повреждена.")?;
+    if data["id"] != identity {
+        return Err("Копия относится к другой установке MuMu. Настройки не изменены.".into());
+    }
+    let map: Values = serde_json::from_value(data["values"].clone())
+        .map_err(|_| "Повреждены значения в копии.")?;
+    if !map.contains_key(FPS)
+        || map
+            .iter()
+            .any(|(k, v)| !KEYS.contains(&k.as_str()) || !sane(k, v))
+    {
+        return Err("Копия содержит неверные настройки.".into());
+    }
+    Ok(map)
+}
+impl Store {
+    fn preserve(&self, old: &Values) -> Res<Values> {
+        if self
+            .file
+            .try_exists()
+            .map_err(|_| "Ошибка чтения локального профиля.")?
+        {
+            return snapshot(&self.file, &self.identity);
+        }
+        let raw = json!({"id":self.identity,"values":old}).to_string();
+        let create = || -> std::io::Result<()> {
+            if let Some(dir) = self.file.parent() {
+                fs::create_dir_all(dir)?
+            }
+            let mut f = fs::File::create_new(&self.file)?;
+            f.write_all(raw.as_bytes())?;
+            f.sync_all()
+        };
+        create().map_err(|_| "Не удалось сохранить исходные настройки. Изменения отменены.")?;
+        snapshot(&self.file, &self.identity)
+    }
+}
+fn subset(old: &Values, keys: &Values) -> Values {
+    old.iter()
+        .filter(|(k, _)| keys.contains_key(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+fn update(m: &impl Manager, old: &Values, goal: &Values) -> Res<bool> {
+    if matches(old, goal) {
+        return Ok(true);
+    }
+    stopped(m)?;
+    if write_checked(m, goal).is_ok() {
+        return Ok(true);
+    }
+    let prior = subset(old, goal);
+    if read(m).is_ok_and(|v| matches(&v, &prior)) {
+        return Ok(false);
+    }
+    stopped(m)?;
+    write_checked(m, &prior).map_err(|_| {
+        "MuMu применил часть параметров. Закройте его и нажмите «Вернуть настройки»."
+    })?;
+    Ok(false)
+}
+pub fn restore(m: &impl Manager, b: &Store) -> Res<String> {
+    stopped(m)?;
+    let values = snapshot(&b.file, &b.identity)?;
+    let now = read(m)?;
+    if !values.keys().all(|k| now.contains_key(k)) {
+        return Err("Изменились возможности MuMu. Копия сохранена.".into());
+    }
+    if !update(m, &now, &values)? {
+        return Err("Не удалось восстановить профиль. Копия сохранена.".into());
+    }
+    fs::remove_file(&b.file).map_err(|_| "Параметры возвращены, но копия осталась на диске.")?;
+    Ok("Исходные настройки MuMu восстановлены и проверены.".into())
+}
+pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
+    let old = read(m)?;
+    let saved = b.preserve(&old)?;
+    let mut goal = Values::new();
+    let mut active = vec![format!("{} FPS", p.fps)];
+    goal.insert(FPS.to_string(), p.fps.to_string());
+    let adjustable = |keys: &[&str]| {
+        keys.iter()
+            .all(|k| old.contains_key(*k) && saved.contains_key(*k))
+    };
+    let groups = [
+        (
+            vec![
+                (CPU, p.cores.to_string()),
+                (RAM, p.gb.to_string()),
+                (PERF, "custom".into()),
+            ],
+            format!("{} ядра, {} ГБ", p.cores, p.gb),
+        ),
+        (
+            vec![
+                (W, p.w.to_string()),
+                (H, p.h.to_string()),
+                (DPI, p.dpi.to_string()),
+                (MODE, "custom".into()),
+            ],
+            format!("{}×{}", p.w, p.h),
+        ),
+    ];
+    // MuMu supports repeated -k and -val. Normal launches need one write and
+    // one readback, not a series of processes for each individual setting.
+    let mut all = goal.clone();
+    let mut descriptions = active.clone();
+    for (group, description) in &groups {
+        if adjustable(&group.iter().map(|(k, _)| *k).collect::<Vec<_>>()) {
+            all.extend(group.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            descriptions.push(description.clone());
+        }
+    }
+    if update(m, &old, &all)? {
+        return Ok(descriptions.join(" · "));
+    }
+    // update() verified rollback. Some releases only support a subset.
+    if all.len() == 1 || !update(m, &read(m)?, &goal)? {
+        return Err("Этот MuMu не поддержал лимит кадров. Прежний лимит сохранён.".into());
+    }
+    let mut before = goal;
+    for (group, description) in groups {
+        if !adjustable(&group.iter().map(|(k, _)| *k).collect::<Vec<_>>()) {
+            continue;
+        }
+        let mut next = before.clone();
+        next.extend(group.into_iter().map(|(k, v)| (k.to_string(), v)));
+        let current = read(m)?;
+        if !next.keys().all(|k| current.contains_key(k)) {
+            continue;
+        }
+        if update(m, &current, &next)? {
+            active.push(description);
+            before = next;
+        }
+    }
+    if !matches(&read(m)?, &before) {
+        return Err("Не все настройки сохранились. Копия доступна для возврата.".into());
+    }
+    Ok(active.join(" · "))
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Game,
+    Market,
+    Restore,
+    Plain,
+}
+#[derive(Debug)]
+pub struct Outcome {
+    pub message: String,
+    pub auto_exit: bool,
+}
+impl Outcome {
+    fn note(message: String) -> Self {
+        Self {
+            message,
+            auto_exit: false,
+        }
+    }
+}
+fn app(m: &impl Manager, pkg: &str, cmd: &str) -> Res<Value> {
+    m.call(&["control", "-v", "0", "app", cmd, "-pkg", pkg])
+}
+pub fn run(
+    m: &impl Manager,
+    root: &Path,
+    path: &str,
+    p: Profile,
+    action: Action,
+    progress: impl Fn(&str),
+) -> Res<Outcome> {
+    progress("Проверяю основной эмулятор MuMu № 0…");
+    let v = info(m)?;
+    let store = Store {
+        file: root.join("original.json"),
+        identity: format!(
+            "{}|0|{}",
+            path.to_lowercase(),
+            field(&v, "created_timestamp").unwrap_or_default()
+        ),
+    };
+    if action == Action::Restore {
+        return restore(m, &store).map(Outcome::note);
+    }
+    let running = flag(&v, "is_process_started") == Some(true);
+    let mut summary = if action == Action::Game && !running {
+        progress("Сохраняю профиль, применяю и проверяю параметры…");
+        let s = optimize(m, p, &store)?;
+        progress(&format!("Проверено · {s}"));
+        s
+    } else if running && action == Action::Game {
+        "MuMu уже работал. Для автонастройки закройте его перед запуском.".into()
+    } else {
+        "Настройки не менялись.".into()
+    };
+    let pkg = if action == Action::Market {
+        PLAY
+    } else {
+        BLACK
+    };
+    let label = if pkg == PLAY {
+        "Google Play"
+    } else {
+        "Black Russia"
+    };
+    if !running {
+        progress("Запускаю MuMu. Ожидаю готовности Android…");
+        m.call(&["control", "-v", "0", "launch"])?;
+    }
+    let start = Instant::now();
+    if !running || flag(&v, "is_android_started") != Some(true) {
+        loop {
+            if start.elapsed() > Duration::from_secs(125) {
+                return Err(
+                    "Android ещё не готов. Дождитесь рабочего стола MuMu и повторите.".into(),
+                );
+            }
+            sleep(Duration::from_millis(1800));
+            if let Ok(status) = info(m) {
+                if field(&status, "launch_err_code").is_some_and(|s| s != "0") {
+                    return Err("MuMu сообщил об ошибке запуска. Проверьте его окно.".into());
+                }
+                if flag(&status, "is_android_started") == Some(true) {
+                    if action == Action::Game && !running {
+                        if let Some(pid) =
+                            field(&status, "headless_pid").and_then(|v| v.parse::<u32>().ok())
+                        {
+                            if m.optimize_new_vm(pid) {
+                                summary.push_str(" · EcoQoS снят");
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    progress(&format!("Android готов. Открываю {label}…"));
+    let state = app(m, pkg, "info").ok().and_then(|v| field(&v, "state"));
+    if state.as_deref() == Some("not_installed") {
+        if pkg == PLAY {
+            return Err("В этом экземпляре MuMu нет Google Play.".into());
+        }
+        app(m, PLAY, "launch")?;
+        return Ok(Outcome::note(
+            "В MuMu № 0 игра не найдена. Проверьте экземпляр и установку в Google Play.".into(),
+        ));
+    }
+    app(m, pkg, "launch")?;
+    for _ in 0..6 {
+        sleep(Duration::from_millis(1100));
+        match app(m, pkg, "info")
+            .ok()
+            .and_then(|v| field(&v, "state"))
+            .as_deref()
+        {
+            Some("running") => {
+                return Ok(Outcome {
+                    message: format!("{label} · {summary}"),
+                    auto_exit: pkg == BLACK,
+                })
+            }
+            Some("not_installed") => {
+                return Err(format!("Приложение {label} не установлено в MuMu № 0."))
+            }
+            _ => {}
+        }
+    }
+    Ok(Outcome::note(format!(
+        "Запуск {label} не подтверждён. Проверьте окно MuMu. {summary}"
+    )))
+}
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,751 @@
+use crate::{
+    core::{self, Action, Mode, Outcome, Res},
+    platform::{self, wide, System},
+};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    mem::zeroed,
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::mpsc::{channel, Receiver, TryRecvError},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    UI::{
+        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED},
+        HiDpi::GetDpiForSystem,
+        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        WindowsAndMessaging::*,
+    },
+};
+const BG: u32 = 0x111418;
+const PANEL: u32 = 0x1d2128;
+const WHITE: u32 = 0xf5f6fa;
+const DIM: u32 = 0xa9b1be;
+const RED: u32 = 0xff5948;
+const MINT: u32 = 0x55e6bd;
+const WW: i32 = 700;
+const HH: i32 = 532;
+const IDS: [(i32, &str, i32, i32, i32, i32); 7] = [
+    (101, "Оптимизировать и играть", 26, 411, 421, 54),
+    (102, "Google Play", 457, 411, 217, 54),
+    (103, "Выбрать MuMu", 15, 477, 143, 36),
+    (104, "Без изменений", 165, 477, 144, 36),
+    (105, "Вернуть настройки", 502, 477, 180, 36),
+    (106, "Замер ПК и игры", 328, 477, 154, 36),
+    (107, "Режим", 26, 265, 170, 76),
+];
+enum Status {
+    Progress(String),
+    Done(Res<Outcome>),
+}
+struct App {
+    mode: Cell<Mode>,
+    dpi: i32,
+    vm: RefCell<Option<PathBuf>>,
+    system: RefCell<System>,
+    msg: RefCell<String>,
+    color: Cell<u32>,
+    rx: RefCell<Option<Receiver<Status>>>,
+}
+thread_local! {static STATE:OnceCell<App>=const{OnceCell::new()};}
+fn rgb(c: u32) -> u32 {
+    (c & 0xff) << 16 | (c & 0xff00) | ((c >> 16) & 0xff)
+}
+fn blend(a: u32, b: u32, t: i32) -> u32 {
+    let part =
+        |n: u32| ((((a >> n) & 255) * (255 - t as u32) + ((b >> n) & 255) * t as u32) / 255) << n;
+    part(0) | part(8) | part(16)
+}
+fn scale(dpi: i32, n: i32) -> i32 {
+    (dpi * n + 48) / 96
+}
+struct Canvas(HDC, i32);
+impl Canvas {
+    fn s(&self, n: i32) -> i32 {
+        scale(self.1, n)
+    }
+    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.s(x),
+            top: self.s(y),
+            right: self.s(x + w),
+            bottom: self.s(y + h),
+        }
+    }
+    unsafe fn fill(&self, x: i32, y: i32, w: i32, h: i32, c: u32) {
+        let b = GetStockObject(DC_BRUSH);
+        SetDCBrushColor(self.0, rgb(c));
+        FillRect(self.0, &self.rect(x, y, w, h), b);
+    }
+    unsafe fn ink(&self, c: u32) {
+        SelectObject(self.0, GetStockObject(DC_BRUSH));
+        SelectObject(self.0, GetStockObject(NULL_PEN));
+        SetDCBrushColor(self.0, rgb(c));
+    }
+    unsafe fn panel(&self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
+        let rect = self.rect(x, y, w, h);
+        self.ink(c);
+        RoundRect(
+            self.0,
+            rect.left,
+            rect.top,
+            rect.right + 1,
+            rect.bottom + 1,
+            self.s(r * 2),
+            self.s(r * 2),
+        );
+    }
+    unsafe fn poly(&self, p: &[(i32, i32)], c: u32) {
+        self.ink(c);
+        let points: Vec<POINT> = p
+            .iter()
+            .map(|(x, y)| POINT {
+                x: self.s(*x),
+                y: self.s(*y),
+            })
+            .collect();
+        Polygon(self.0, points.as_ptr(), points.len() as i32);
+    }
+    unsafe fn label(
+        &self,
+        s: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        sz: i32,
+        weight: i32,
+        c: u32,
+        flags: u32,
+    ) {
+        let name = if weight >= 850 {
+            "Segoe UI Black"
+        } else {
+            "Segoe UI"
+        };
+        let f = CreateFontW(
+            -self.s(sz),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide(name).as_ptr(),
+        );
+        let old = SelectObject(self.0, f);
+        SetBkMode(self.0, TRANSPARENT as i32);
+        SetTextColor(self.0, rgb(c));
+        let mut r = self.rect(x, y, w, h);
+        let buf = wide(s);
+        DrawTextW(
+            self.0,
+            buf.as_ptr(),
+            -1,
+            &mut r,
+            flags | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(self.0, old);
+        DeleteObject(f);
+    }
+    unsafe fn text(&self, s: &str, x: i32, y: i32, w: i32, h: i32, sz: i32, wt: i32, c: u32) {
+        self.label(s, x, y, w, h, sz, wt, c, DT_SINGLELINE | DT_VCENTER)
+    }
+    unsafe fn banner(&self) {
+        // Procedural sunset, cut skyline and mountain road. No bitmap assets.
+        let dc = self.0;
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, 0, self.s(56), self.s(WW), self.s(219));
+        for x in 0..WW {
+            let t = ((x - 277).max(0) * 255 / (WW - 277)).min(255);
+            self.fill(x, 56, 1, 164, blend(0x1b2028, 0x69212d, t));
+        }
+        let cx = 558;
+        let cy = 139;
+        for i in -67..=67 {
+            let d = ((67 * 67 - i * i) as f64).sqrt() as i32;
+            if i < 6 || i % 11 > i / 15 {
+                self.fill(
+                    cx - d,
+                    cy + i,
+                    d * 2,
+                    1,
+                    blend(0xffbf73, 0xff3847, (i + 67) * 255 / 134),
+                )
+            }
+        }
+        self.poly(
+            &[
+                (302, 191),
+                (381, 159),
+                (415, 165),
+                (458, 129),
+                (488, 149),
+                (517, 142),
+                (552, 164),
+                (612, 128),
+                (634, 132),
+                (683, 96),
+                (720, 120),
+                (720, 226),
+                (302, 226),
+            ],
+            0x972638,
+        );
+        self.poly(
+            &[
+                (305, 197),
+                (405, 167),
+                (438, 175),
+                (472, 153),
+                (491, 168),
+                (519, 160),
+                (558, 186),
+                (622, 158),
+                (644, 161),
+                (684, 147),
+                (713, 160),
+                (713, 224),
+                (300, 230),
+            ],
+            0x541e30,
+        );
+        for (x, y, w) in [
+            (380, 152, 24),
+            (401, 119, 15),
+            (416, 134, 11),
+            (430, 143, 17),
+            (449, 110, 16),
+            (456, 100, 6),
+            (466, 125, 17),
+            (485, 140, 14),
+            (500, 166, 10),
+            (611, 132, 19),
+            (632, 117, 15),
+            (646, 98, 19),
+            (672, 126, 17),
+            (687, 91, 14),
+        ] {
+            self.fill(x, y, w, 195 - y, 0x301c2c);
+            for j in (y + 6..173).step_by(7) {
+                if j % 3 != 0 {
+                    self.fill(x + 3, j, 3, 2, 0xde6553)
+                }
+            }
+        }
+        self.poly(
+            &[
+                (270, 217),
+                (335, 177),
+                (422, 184),
+                (480, 174),
+                (546, 182),
+                (570, 182),
+                (683, 161),
+                (731, 161),
+                (731, 230),
+                (270, 230),
+            ],
+            0x171b23,
+        );
+        self.poly(&[(548, 182), (565, 182), (681, 219), (394, 219)], 0x41404b);
+        self.poly(&[(547, 182), (550, 182), (422, 219), (397, 219)], RED);
+        self.poly(&[(562, 182), (565, 182), (681, 219), (660, 219)], 0xff7954);
+        self.poly(&[(553, 185), (554, 185), (539, 195), (535, 195)], 0xffd0a6);
+        self.poly(&[(531, 199), (536, 199), (513, 219), (500, 219)], 0xffd0a6);
+        for (x, y, w) in [
+            (315, 200, 77),
+            (326, 189, 70),
+            (320, 211, 56),
+            (353, 196, 104),
+            (586, 190, 103),
+            (642, 204, 62),
+        ] {
+            self.fill(x, y, w, 1, 0xde484d);
+        }
+        RestoreDC(dc, saved);
+        self.text("BLACK", 25, 67, 290, 60, 54, 900, WHITE);
+        self.text("RUSSIA", 25, 118, 302, 60, 54, 900, RED);
+        self.text(
+            "MuMuPlayer    /    Эмулятор № 0",
+            29,
+            181,
+            343,
+            26,
+            14,
+            500,
+            0xd3d9e3,
+        );
+    }
+    unsafe fn paint(&self, a: &App) {
+        self.fill(0, 0, WW, HH, BG);
+        self.poly(&[(27, 40), (38, 16), (47, 16), (36, 40)], RED);
+        self.poly(&[(40, 40), (51, 16), (60, 16), (49, 40)], 0xff9872);
+        self.text("RuiLaunch", 71, 10, 184, 35, 20, 700, WHITE);
+        let sys = a.system.borrow();
+        self.label(
+            if sys.battery {
+                "От батареи"
+            } else {
+                "От сети"
+            },
+            479,
+            12,
+            195,
+            32,
+            14,
+            600,
+            MINT,
+            DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+        );
+        self.banner();
+        let p = sys.profile;
+        self.text("АВТОПРОФИЛЬ", 27, 229, 151, 28, 13, 700, WHITE);
+        let refresh = if sys.hz > 1 {
+            format!("   /   {} Гц", sys.hz)
+        } else {
+            String::new()
+        };
+        let hardware = format!(
+            "Ядра  {}    /    ОЗУ  {:.1} ГБ{}",
+            sys.cores,
+            sys.ram as f64 / 1024.,
+            refresh
+        );
+        self.label(
+            &hardware,
+            180,
+            228,
+            493,
+            29,
+            14,
+            400,
+            DIM,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+        for (x, w, t, v) in [
+            (206, 211, "Разрешение", format!("{} × {}", p.w, p.h)),
+            (
+                427,
+                247,
+                "Ресурсы MuMu",
+                format!("{} ядра  ·  {} ГБ", p.cores, p.gb),
+            ),
+        ] {
+            self.panel(x, 265, w, 76, 10, PANEL);
+            self.text(t, x + 16, 273, w - 24, 22, 14, 400, DIM);
+            self.text(&v, x + 16, 293, w - 23, 39, 23, 700, WHITE);
+        }
+        self.panel(27, 362, 9, 9, 5, a.color.get());
+        self.label(
+            &a.msg.borrow(),
+            48,
+            355,
+            625,
+            52,
+            15,
+            450,
+            0xe2e6ee,
+            DT_WORDBREAK,
+        );
+    }
+    unsafe fn button(&self, d: &DRAWITEMSTRUCT, a: &App) {
+        let Some(&(id, label, _, _, w, h)) = IDS.iter().find(|t| t.0 == d.CtlID as i32) else {
+            return;
+        };
+        let primary = id == 101;
+        let disabled = d.itemState & ODS_DISABLED != 0;
+        let down = d.itemState & ODS_SELECTED != 0;
+        self.fill(0, 0, w + 2, h + 2, BG);
+        if id == 107 {
+            self.panel(0, 0, w, h, 10, if down { 0x464351 } else { 0x292529 });
+            let color = if disabled { DIM } else { 0xff8974 };
+            let kind = a.mode.get().label();
+            self.text(&format!("Режим · {kind}"), 15, 8, 145, 22, 14, 600, color);
+            self.text(
+                &format!("{} FPS", a.system.borrow().profile.fps),
+                15,
+                28,
+                119,
+                39,
+                23,
+                700,
+                WHITE,
+            );
+            self.poly(&[(140, 43), (147, 50), (154, 43)], color);
+            if d.itemState & ODS_FOCUS != 0 {
+                self.fill(59, 71, 55, 2, RED);
+            }
+            return;
+        }
+        if primary || id == 102 || down {
+            self.panel(
+                0,
+                0,
+                w,
+                h,
+                10,
+                match (primary, disabled, down) {
+                    (_, true, _) => PANEL,
+                    (true, _, true) => 0xdf493b,
+                    (true, _, _) => RED,
+                    (false, _, true) => 0x424957,
+                    _ => 0x2a303a,
+                },
+            );
+        }
+        if d.itemState & ODS_FOCUS != 0 {
+            self.fill(w / 2 - 17, h - 5, 34, 2, if primary { BG } else { DIM });
+        }
+        let color = if disabled {
+            0x818a99
+        } else if primary {
+            0x141418
+        } else if id == 102 {
+            WHITE
+        } else {
+            DIM
+        };
+        if primary {
+            self.poly(&[(56, 18), (56, 36), (70, 27)], color)
+        }
+        self.label(
+            label,
+            if primary { 8 } else { 0 },
+            if down { 1 } else { 0 },
+            w,
+            h,
+            if primary {
+                18
+            } else if id == 102 {
+                17
+            } else {
+                14
+            },
+            if primary { 700 } else { 600 },
+            color,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+    }
+}
+impl App {
+    unsafe fn note(&self, window: HWND, msg: String, c: u32) {
+        self.color.set(c);
+        self.msg.replace(msg);
+        InvalidateRect(window, null(), 0);
+    }
+    unsafe fn lock(&self, window: HWND, busy: bool) {
+        let exists = platform::root()
+            .ok()
+            .is_some_and(|p| p.join("original.json").exists());
+        for &(id, ..) in &IDS {
+            EnableWindow(
+                GetDlgItem(window, id),
+                (!busy && (id != 105 || exists)) as i32,
+            );
+        }
+    }
+    unsafe fn click(&self, hwnd: HWND, id: i32) {
+        if self.rx.borrow().is_some() {
+            return;
+        }
+        KillTimer(hwnd, 2);
+        if id == 107 {
+            self.mode.set(self.mode.get().next());
+            self.system.replace(platform::system(self.mode.get()));
+            let text=match self.mode.get(){
+                Mode::Auto=>"Авто · лимит 60 FPS. Подбирает разрешение с учётом ОЗУ и питания.",
+                Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
+                Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Нажмите ещё раз для режима «Авто».",
+            };
+            self.note(hwnd, text.into(), MINT);
+            InvalidateRect(GetDlgItem(hwnd, 107), null(), 0);
+            return;
+        }
+        if id == 106 {
+            let selected = self.vm.borrow().clone();
+            let (tx, rx) = channel();
+            self.rx.replace(Some(rx));
+            self.lock(hwnd, true);
+            SetTimer(hwnd, 1, 150, None);
+            std::thread::spawn(move || {
+                let result = platform::probe(selected, |s| {
+                    let _ = tx.send(Status::Progress(s.into()));
+                });
+                let _ = tx.send(Status::Done(result.map(|message| Outcome {
+                    message,
+                    auto_exit: false,
+                })));
+            });
+            return;
+        }
+        let action = match id {
+            101 => Action::Game,
+            102 => Action::Market,
+            104 => Action::Plain,
+            105 => Action::Restore,
+            103 => Action::Plain,
+            _ => return,
+        };
+        if id == 103 || self.vm.borrow().is_none() {
+            let Some(path) = platform::select(hwnd) else {
+                return;
+            };
+            self.vm.replace(Some(path));
+            if id == 103 {
+                self.note(
+                    hwnd,
+                    "Путь выбран. Перед запуском проверю подпись MuMuManager.exe.".into(),
+                    MINT,
+                );
+                return;
+            }
+        }
+        let Some(path) = self.vm.borrow().clone() else {
+            return;
+        };
+        if action == Action::Restore
+            && MessageBoxW(
+                hwnd,
+                wide("Вернуть сохранённые значения FPS, разрешения, ядер и памяти для MuMu № 0?")
+                    .as_ptr(),
+                wide("RuiLaunch").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION,
+            ) != IDYES
+        {
+            return;
+        }
+        self.system.replace(platform::system(self.mode.get()));
+        let profile = self.system.borrow().profile;
+        let (tx, rx) = channel();
+        self.rx.replace(Some(rx));
+        self.note(hwnd, "Проверяю MuMuManager.exe…".into(), MINT);
+        self.lock(hwnd, true);
+        SetTimer(hwnd, 1, 150, None);
+        std::thread::spawn(move || {
+            let result = (|| -> Res<Outcome> {
+                let manager = platform::Exe::open(path.clone())?;
+                core::run(
+                    &manager,
+                    &platform::root()?,
+                    &path.to_string_lossy(),
+                    profile,
+                    action,
+                    |s| {
+                        let _ = tx.send(Status::Progress(s.to_owned()));
+                    },
+                )
+            })();
+            let _ = tx.send(Status::Done(result));
+        });
+    }
+    unsafe fn tick(&self, hwnd: HWND) {
+        loop {
+            let res = match self.rx.borrow().as_ref() {
+                Some(r) => r.try_recv(),
+                None => return,
+            };
+            match res {
+                Err(TryRecvError::Empty) => return,
+                Ok(Status::Progress(s)) => self.note(hwnd, s, MINT),
+                done => {
+                    KillTimer(hwnd, 1);
+                    self.rx.replace(None);
+                    match done {
+                        Ok(Status::Done(Ok(out))) => {
+                            let mut message = out.message;
+                            if out.auto_exit {
+                                message.push_str("  Игра запущена. Лаунчер закроется через 6 с.");
+                                SetTimer(hwnd, 2, 6000, None);
+                            }
+                            self.note(hwnd, message, MINT)
+                        }
+                        Ok(Status::Done(Err(s))) => self.note(hwnd, s, RED),
+                        _ => self.note(hwnd, "Не удалось получить ответ от MuMu.".into(), RED),
+                    }
+                    self.lock(hwnd, false);
+                    SetFocus(GetDlgItem(hwnd, 101));
+                    return;
+                }
+            }
+        }
+    }
+    unsafe fn dispatch(&self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            WM_ERASEBKGND => return 1,
+            WM_COMMAND => {
+                if w >> 16 == 0 {
+                    self.click(hwnd, (w & 65535) as i32)
+                }
+            }
+            WM_TIMER if w == 2 => {
+                KillTimer(hwnd, 2);
+                if self.rx.borrow().is_none() {
+                    DestroyWindow(hwnd);
+                }
+            }
+            WM_TIMER => self.tick(hwnd),
+            WM_POWERBROADCAST => {
+                if self.rx.borrow().is_none() {
+                    self.system.replace(platform::system(self.mode.get()));
+                    InvalidateRect(hwnd, null(), 0);
+                    InvalidateRect(GetDlgItem(hwnd, 107), null(), 0);
+                }
+                return 1;
+            }
+            WM_DRAWITEM => {
+                let d = &*(l as *const DRAWITEMSTRUCT);
+                let old = SaveDC(d.hDC);
+                Canvas(d.hDC, self.dpi).button(d, self);
+                RestoreDC(d.hDC, old);
+                return 1;
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let b = CreateCompatibleDC(dc);
+                let width = scale(self.dpi, WW);
+                let height = scale(self.dpi, HH);
+                let bmp = CreateCompatibleBitmap(dc, width, height);
+                let old = SelectObject(b, bmp);
+                Canvas(b, self.dpi).paint(self);
+                BitBlt(dc, 0, 0, width, height, b, 0, 0, SRCCOPY);
+                SelectObject(b, old);
+                DeleteObject(bmp);
+                DeleteDC(b);
+                EndPaint(hwnd, &ps);
+            }
+            WM_CLOSE if self.rx.borrow().is_some() => {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(hwnd, msg, w, l),
+        }
+        0
+    }
+}
+unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    STATE.with(|s| s.get().unwrap().dispatch(hwnd, msg, w, l))
+}
+pub fn show() {
+    unsafe {
+        SetProcessDPIAware();
+        let name = wide("RuiLaunch.MuMu.1");
+        let single = CreateMutexW(null(), 0, name.as_ptr());
+        if single.is_null() {
+            return;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(name.as_ptr(), null());
+            if !other.is_null() {
+                ShowWindow(other, SW_RESTORE);
+                SetForegroundWindow(other);
+            }
+            CloseHandle(single);
+            return;
+        }
+        let h = GetModuleHandleW(null());
+        let mut cls: WNDCLASSW = zeroed();
+        cls.hInstance = h;
+        cls.lpfnWndProc = Some(wnd);
+        cls.lpszClassName = name.as_ptr();
+        cls.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+        cls.hIcon = LoadIconW(h, 1usize as _);
+        if RegisterClassW(&cls) == 0 {
+            return;
+        }
+        let mut area: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
+        let dpi = (GetDpiForSystem() as i32)
+            .min((area.bottom - area.top - 70) * 96 / HH)
+            .min((area.right - area.left - 24) * 96 / WW)
+            .clamp(72, 240);
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: scale(dpi, WW),
+            bottom: scale(dpi, HH),
+        };
+        AdjustWindowRect(&mut r, style, 0);
+        let width = r.right - r.left;
+        let height = r.bottom - r.top;
+        let vm = platform::find();
+        let found = vm.is_some();
+        let msg = if found {
+            "MuMu найден. Для первой автонастройки закройте эмулятор. Прежние значения сохранятся."
+        } else {
+            "Выберите MuMuManager.exe из папки установленного MuMuPlayer. Обычно он лежит в nx_main или shell."
+        };
+        let app = App {
+            mode: Cell::new(Mode::Auto),
+            dpi,
+            vm: RefCell::new(vm),
+            system: RefCell::new(platform::system(Mode::Auto)),
+            msg: RefCell::new(msg.into()),
+            color: Cell::new(if found { MINT } else { 0xffb55e }),
+            rx: RefCell::new(None),
+        };
+        STATE.with(|cell| {
+            let _ = cell.set(app);
+        });
+        let window = CreateWindowExW(
+            0,
+            name.as_ptr(),
+            wide("RuiLaunch  •  Black Russia").as_ptr(),
+            style,
+            (area.left + area.right - width) / 2,
+            (area.top + area.bottom - height) / 2,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            h,
+            null(),
+        );
+        if window.is_null() {
+            return;
+        }
+        for (id, label, x, y, w, height) in IDS {
+            CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                wide(label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                scale(dpi, x),
+                scale(dpi, y),
+                scale(dpi, w),
+                scale(dpi, height),
+                window,
+                id as usize as _,
+                h,
+                null(),
+            );
+        }
+        STATE.with(|cell| cell.get().unwrap().lock(window, false));
+        ShowWindow(window, SW_SHOW);
+        SetFocus(GetDlgItem(window, 101));
+        let mut message: MSG = zeroed();
+        while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if message.message == WM_KEYDOWN && message.wParam == 13 {
+                let id = GetDlgCtrlID(message.hwnd);
+                if IDS.iter().any(|b| b.0 == id) {
+                    SendMessageW(window, WM_COMMAND, id as usize, 0);
+                }
+            } else if IsDialogMessageW(window, &message) == 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        CloseHandle(single);
+    }
+}

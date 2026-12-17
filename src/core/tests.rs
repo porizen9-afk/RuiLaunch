@@ -1,0 +1,226 @@
+use super::*;
+use std::cell::{Cell, RefCell};
+struct Vm {
+    cfg: RefCell<Value>,
+    online: Cell<bool>,
+    bad_mode: Cell<bool>,
+    installed: Cell<bool>,
+    start: Cell<bool>,
+    calls: RefCell<Vec<String>>,
+}
+fn vm() -> Vm {
+    Vm {
+        cfg: RefCell::new(
+            json!({"max_frame_rate":"100","resolution_mode":"tablet.1","resolution_width.custom":"1920.00000","resolution_height.custom":"1080.0","resolution_dpi.custom":280,"performance_cpu.custom":"4","performance_mem.custom":"6.0000","performance_mode":"middle","phone_number":"not for the backup"}),
+        ),
+        online: Cell::new(false),
+        bad_mode: Cell::new(false),
+        installed: Cell::new(true),
+        start: Cell::new(false),
+        calls: RefCell::new(vec![]),
+    }
+}
+impl Manager for Vm {
+    fn call(&self, args: &[&str]) -> Res<Value> {
+        assert_eq!(&args[1..3], &["-v", "0"]);
+        self.calls.borrow_mut().push(args.join(" "));
+        Ok(match args {
+            ["info", ..] => {
+                json!({"index":"0","is_process_started":self.online.get(),"is_android_started":self.online.get(),"created_timestamp":37})
+            }
+            ["setting", _, _, "-aw"] => self.cfg.borrow().clone(),
+            ["setting", _, _, kv @ ..] => {
+                assert!(!self.online.get());
+                for pair in kv.chunks(4) {
+                    assert_eq!((pair[0], pair[2]), ("-k", "-val"));
+                    assert!(KEYS.contains(&pair[1]));
+                    if pair[1] == MODE && pair[3] == "custom" && self.bad_mode.get() {
+                        return Err("partial".into());
+                    }
+                    self.cfg.borrow_mut()[pair[1]] = json!(pair[3]);
+                }
+                Value::Null
+            }
+            ["control", _, _, "launch"] => {
+                self.online.set(true);
+                Value::Null
+            }
+            ["control", _, _, "app", "info", "-pkg", pkg] => {
+                json!({"state":if *pkg==BLACK&&!self.installed.get(){"not_installed"}else if self.start.get(){"running"}else{"stopped"}})
+            }
+            ["control", _, _, "app", "launch", "-pkg", pkg] => {
+                assert!(*pkg == BLACK || *pkg == PLAY);
+                self.start.set(true);
+                Value::Null
+            }
+            _ => panic!("unexpected manager command {args:?}"),
+        })
+    }
+}
+struct Folder(PathBuf);
+fn folder(id: &str) -> Folder {
+    let dir = std::env::temp_dir().join(format!("ruilaunch-{}-{id}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    Folder(dir)
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn run_here(v: &Vm, d: &Folder, a: Action) -> Res<Outcome> {
+    run(
+        v,
+        &d.0,
+        "manager.exe",
+        plan(4, 7580, false, 120, Mode::Auto),
+        a,
+        |_| {},
+    )
+}
+#[test]
+fn no_silent_low_cap() {
+    for hz in [0, 60, 75, 90, 120, 144, 165, 240] {
+        for battery in [true, false] {
+            let p = plan(4, 7580, battery, hz, Mode::Auto);
+            assert_eq!((p.fps, p.cores, p.gb, p.w, p.h), (60, 2, 3, 960, 540))
+        }
+    }
+    let p = plan(6, 7600, false, 120, Mode::Auto.next().next());
+    assert_eq!((p.fps, p.w, p.h, p.cores), (60, 1280, 720, 4));
+    assert_eq!(Mode::Auto.next().label(), "Ровный");
+}
+#[test]
+fn optional_cadence() {
+    for (hz, limit) in [(60, 30), (120, 40), (144, 36), (90, 45)] {
+        assert_eq!(plan(4, 7580, false, hz, Mode::Steady).fps, limit)
+    }
+}
+#[test]
+fn json_formats() {
+    assert_eq!(
+        parse(br#"{"0":{"error_code":0,"is_process_started":true}}"#).unwrap()
+            ["is_process_started"],
+        true
+    );
+    assert_eq!(
+        parse(b"info\n{\"data\":{\"index\":0}}").unwrap()["index"],
+        0
+    );
+    assert!(parse(br#"{"0":{"error_code":3}}"#).is_err());
+    assert!(parse(b"not-json").is_err());
+    assert!(same("2.000000", "2"));
+}
+#[test]
+fn settings_and_restore() {
+    let v = vm();
+    let d = folder("restore");
+    let before = read(&v).unwrap();
+    let result = run_here(&v, &d, Action::Game).unwrap();
+    assert!(result.auto_exit && result.message.contains("60 FPS"));
+    assert!(v
+        .calls
+        .borrow()
+        .contains(&"control -v 0 app launch -pkg com.launcher.brgame".into()));
+    assert_eq!(read(&v).unwrap()[RAM], "3");
+    let file = d.0.join("original.json");
+    assert!(!fs::read_to_string(&file).unwrap().contains("phone"));
+    let b = Store {
+        file: file.clone(),
+        identity: "manager.exe|0|37".into(),
+    };
+    assert!(restore(&v, &b).is_err());
+    v.online.set(false);
+    optimize(&v, plan(4, 7580, false, 60, Mode::Fast), &b).unwrap();
+    assert_eq!(read(&v).unwrap()[W], "1280");
+    restore(&v, &b).unwrap();
+    assert_eq!(read(&v).unwrap(), before);
+    assert!(!file.exists());
+}
+#[test]
+fn partial_change_rolled_back() {
+    let v = vm();
+    v.bad_mode.set(true);
+    let d = folder("partial");
+    let b = Store {
+        file: d.0.join("test.json"),
+        identity: "a".into(),
+    };
+    let result = optimize(&v, plan(4, 7580, false, 60, Mode::Auto), &b).unwrap();
+    assert!(!result.contains("960"));
+    let actual = read(&v).unwrap();
+    assert_eq!(actual[W], "1920.00000");
+    assert_eq!(actual[MODE], "tablet.1");
+    assert_eq!(actual[FPS], "60");
+}
+#[test]
+fn direct_open_running() {
+    let v = vm();
+    v.online.set(true);
+    let d = folder("open");
+    assert!(run_here(&v, &d, Action::Game).unwrap().auto_exit);
+    assert!(!v
+        .calls
+        .borrow()
+        .iter()
+        .any(|t| t.starts_with("setting") || t.contains("shutdown")));
+    assert!(!d.0.join("original.json").exists())
+}
+#[test]
+fn missing_opens_market() {
+    let v = vm();
+    v.online.set(true);
+    v.installed.set(false);
+    let d = folder("missing");
+    assert!(!run_here(&v, &d, Action::Plain).unwrap().auto_exit);
+    assert!(v.calls.borrow().last().unwrap().ends_with(PLAY));
+    assert!(!run_here(&v, &d, Action::Market).unwrap().auto_exit);
+}
+#[test]
+fn fail_closed() {
+    let v = vm();
+    let d = folder("fail");
+    let b = Store {
+        file: d.0.join("test.json"),
+        identity: "a".into(),
+    };
+    fs::write(&b.file, r#"{"id":"a","values":{"max_frame_rate":"--bad"}}"#).unwrap();
+    assert!(restore(&v, &b).is_err());
+    assert!(snapshot(&b.file, "wrong").is_err());
+    v.cfg.borrow_mut()[FPS] = Value::Null;
+    assert!(read(&v).is_err());
+    assert!(!v.calls.borrow().iter().any(|t| t.contains("-val")));
+}
+
+#[test]
+fn wide_reply() {
+    let bytes: Vec<u8> = "\u{feff}{\"0\":{\"index\":\"0\"}}"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(parse(&bytes).unwrap()["index"], "0");
+}
+#[test]
+fn one_write_on_first_run_and_none_on_repeat() {
+    let v = vm();
+    let d = folder("batch");
+    let b = Store {
+        file: d.0.join("original.json"),
+        identity: "mumu".into(),
+    };
+    let p = plan(4, 7580, false, 60, Mode::Auto);
+    let status = optimize(&v, p, &b).unwrap();
+    assert!(status.contains("960×540"));
+    assert_eq!(
+        v.calls
+            .borrow()
+            .iter()
+            .filter(|s| s.contains("-val"))
+            .count(),
+        1
+    );
+    assert_eq!(v.calls.borrow().len(), 4);
+    v.calls.borrow_mut().clear();
+    assert_eq!(optimize(&v, p, &b).unwrap(), status);
+    assert_eq!(v.calls.borrow().as_slice(), ["setting -v 0 -aw"]);
+}

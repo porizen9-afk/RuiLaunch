@@ -1,0 +1,46 @@
+name: RuiLaunch Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'ruilaunch/windows']
+    tags: ['ruilaunch-v*', 'v*']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Locate Windows resources and Rust
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw 'Windows SDK resource compiler missing' }
+          "RUIC_RC=$($rc.FullName)" >> $env:GITHUB_ENV
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Check window, single instance and 30-second system monitor
+        run: ./scripts/test-windows.ps1
+        shell: pwsh
+      - name: Prepare and verify portable archive
+        run: python scripts/package.py target/release/RuiLaunch.exe
+      - name: Upload Windows build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: dist/
+          name: RuiLaunch-Windows-x64
+          if-no-files-found: error
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          path: qa-results/
+          name: RuiLaunch-report
+          if-no-files-found: ignore

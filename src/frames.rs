@@ -1,0 +1,189 @@
+//! Optional Android presentation timing for the game surface in MuMu #0.
+//! All queries are read-only. No reset of SurfaceFlinger statistics.
+use crate::core::BLACK;
+use serde_json::Value;
+
+pub fn text(bytes: &[u8]) -> String {
+    let source = if bytes.starts_with(&[255, 254]) {
+        String::from_utf16_lossy(
+            &bytes[2..]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let Ok(data) = serde_json::from_str::<Value>(source.trim().trim_start_matches('\u{feff}'))
+    else {
+        return source;
+    };
+    let mut node = &data;
+    for _ in 0..5 {
+        if let Some(s) = node.as_str() {
+            return s.into();
+        }
+        if node.get("error_code").is_some_and(|c| c != 0 && c != "0") {
+            return String::new();
+        }
+        match ["0", "data", "stdout", "output", "result", "out", "response"]
+            .iter()
+            .find_map(|k| node.get(*k))
+        {
+            Some(v) => node = v,
+            None => return String::new(),
+        }
+    }
+    String::new()
+}
+
+// Do not feed arbitrary display labels into a shell. Only accept simple,
+// fully qualified Android SurfaceView names for the game's own package.
+pub fn layer(lines: &str) -> Option<&str> {
+    lines
+        .lines()
+        .map(str::trim)
+        .filter(|s| {
+            if s.len() > 220
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ._#[]()/-:".contains(&b))
+            {
+                return false;
+            }
+            let Some(rest) = s.strip_prefix("SurfaceView") else {
+                return false;
+            };
+            let Some(rest) = rest
+                .trim_start_matches([' ', '[', '-', ':'])
+                .strip_prefix(BLACK)
+            else {
+                return false;
+            };
+            rest.starts_with('/') || rest.starts_with(']')
+        })
+        .max_by_key(|s| (s.contains("(BLAST)"), !s.contains("Background")))
+}
+
+#[derive(Default)]
+pub struct Frames {
+    last: Option<u64>,
+    intervals: Vec<(u32, u64)>,
+}
+
+impl Frames {
+    pub fn record(&mut self, sec: u32, raw: &str) {
+        let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+        // SurfaceFlinger returns refresh period and three timestamps per row.
+        let Some(period) = lines.next().and_then(|v| v.parse::<u64>().ok()) else {
+            return;
+        };
+        if !(1_000_000..=100_000_000).contains(&period) {
+            return;
+        }
+        let mut samples = Vec::new();
+        for row in lines.take(512) {
+            let mut numbers = row.split_whitespace().map(|n| n.parse::<u64>().ok());
+            let (Some(Some(_)), Some(Some(when)), Some(Some(_)), None) = (
+                numbers.next(),
+                numbers.next(),
+                numbers.next(),
+                numbers.next(),
+            ) else {
+                continue;
+            };
+            if when > 0 && when < i64::MAX as u64 {
+                samples.push(when)
+            }
+        }
+        samples.sort_unstable();
+        samples.dedup();
+        let Some(&high) = samples.last() else { return };
+        let prev = self.last;
+        self.last = Some(high.max(prev.unwrap_or(0)));
+        if sec == 0 || prev.is_none() {
+            return;
+        }
+        // Never bridge windows. MuMu can overwrite the whole ring between
+        // samples, so the gap between two dumps is not a long game frame.
+        for pair in samples.windows(2) {
+            if pair[1] > prev.unwrap_or(0) {
+                let dt = pair[1] - pair[0];
+                if dt >= 500_000 {
+                    self.intervals.push((sec, dt))
+                }
+            }
+        }
+    }
+    pub fn csv(&self) -> String {
+        let mut s = String::from("sample_second,frame_interval_ns\r\n");
+        for (t, n) in &self.intervals {
+            s.push_str(&format!("{t},{n}\r\n"))
+        }
+        s
+    }
+    pub fn summary(&self) -> Option<(f64, f64, usize)> {
+        if self.intervals.len() < 20 {
+            return None;
+        }
+        let mut durations = self.intervals.iter().map(|&(_, dt)| dt).collect::<Vec<_>>();
+        durations.sort_unstable();
+        let avg_fps =
+            1e9 * durations.len() as f64 / durations.iter().map(|d| *d as f64).sum::<f64>();
+        let percentile = durations[(95 * durations.len()).div_ceil(100) - 1] as f64 / 1e6;
+        let slow = durations.iter().filter(|&&d| d >= 25_000_000).count();
+        Some((avg_fps, percentile, slow))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn dump(start: u64, n: u64, period: u64) -> String {
+        let mut s = "16666667\n0 0 0\n0 9223372036854775807 1\n".to_string();
+        for i in 0..n {
+            s.push_str(&format!("1 {} 2\n", start + i * period))
+        }
+        s
+    }
+    #[test]
+    fn exact_package_only() {
+        let id = "SurfaceView[com.launcher.brgame/.Game](BLAST)#127";
+        assert_eq!(
+            layer(&format!("SurfaceView[com.other/.Game]#1\n{id}")),
+            Some(id)
+        );
+        for bad in [
+            "SurfaceView[com.launcher.brgame.evil/.Game]",
+            "SurfaceView[com.launcher.brgame/.Game];echo",
+            "SurfaceView[com.launcher.brgame/.A]'",
+            "com.launcher.brgame",
+            "SurfaceView[com.launcher.brgame/.X]$",
+        ] {
+            assert_eq!(layer(bad), None)
+        }
+        assert_eq!(text(br#"{"0":{"output":"a\nb"}}"#), "a\nb");
+        assert!(text(br#"{"0":{"output":"noise","error_code":2}}"#).is_empty());
+    }
+    #[test]
+    fn rolling_samples() {
+        let mut f = Frames::default();
+        f.record(0, &dump(100, 50, 16_666_667));
+        assert!(f.summary().is_none());
+        f.record(10, &dump(100, 100, 16_666_667));
+        f.record(20, &dump(100, 100, 16_666_667));
+        f.record(30, &dump(30_000_000_000, 41, 16_666_667));
+        assert_eq!(f.csv().lines().count(), 91);
+        let (fps, p95, slow) = f.summary().unwrap();
+        assert!((fps - 60.).abs() < 0.001 && (p95 - 16.666667).abs() < 0.001);
+        assert_eq!(slow, 0)
+    }
+    #[test]
+    fn no_fabricated_frames() {
+        let mut f = Frames::default();
+        f.record(0, "no data");
+        f.record(10, &dump(100, 40, 25_000_000));
+        assert!(f.summary().is_none());
+        f.record(20, &dump(100, 80, 25_000_000));
+        assert_eq!(f.summary(), Some((40., 25., 40)));
+    }
+}

@@ -1,0 +1,618 @@
+use crate::core::{parse, plan, Manager, Mode, Profile, Res};
+use serde_json::Value;
+use std::{
+    env, fs,
+    io::Read,
+    mem::{size_of, zeroed},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::{Cryptography::*, WinTrust::*},
+    System::{Power::*, Registry::*, SystemInformation::*},
+    UI::Controls::Dialogs::*,
+};
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn data_string(s: &[u16]) -> String {
+    String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or(&[]))
+}
+pub fn root() -> Res<PathBuf> {
+    let d = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("Недоступен LocalAppData.")?;
+    Ok(d.join("RuiLaunch"))
+}
+pub struct System {
+    pub hz: u32,
+    pub ram: u64,
+    pub cores: u32,
+    pub battery: bool,
+    pub profile: Profile,
+}
+pub fn system(mode: Mode) -> System {
+    unsafe {
+        let mut ram: MEMORYSTATUSEX = zeroed();
+        ram.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        GlobalMemoryStatusEx(&mut ram);
+        let mut p: SYSTEM_POWER_STATUS = zeroed();
+        let battery = GetSystemPowerStatus(&mut p) != 0 && p.ACLineStatus == 0;
+        let mut n = 0;
+        GetLogicalProcessorInformation(null_mut(), &mut n);
+        let mut buf: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
+            vec![zeroed(); n as usize / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>()];
+        let cores = if n != 0 && GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut n) != 0 {
+            buf.iter()
+                .filter(|c| c.Relationship == RelationProcessorCore)
+                .count() as u32
+        } else {
+            0
+        };
+        let ram = ram.ullTotalPhys / 1048576;
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, VREFRESH};
+        let dc = GetDC(null_mut());
+        let hz = GetDeviceCaps(dc, VREFRESH as i32).max(0) as u32;
+        ReleaseDC(null_mut(), dc);
+        System {
+            ram,
+            cores,
+            battery,
+            hz,
+            profile: plan(cores, ram, battery, hz, mode),
+        }
+    }
+}
+fn get(h: HKEY, key: &str, name: &str) -> Option<String> {
+    let mut data = [0u16; 2048];
+    let mut bytes = 4096;
+    let code = unsafe {
+        RegGetValueW(
+            h,
+            wide(key).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if code == 0 {
+        Some(data_string(&data))
+    } else {
+        None
+    }
+}
+fn install_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for h in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        for key in [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            unsafe {
+                let mut k = null_mut();
+                if RegOpenKeyExW(h, wide(key).as_ptr(), 0, KEY_READ, &mut k) != 0 {
+                    continue;
+                }
+                for i in 0..4096 {
+                    let mut b = [0u16; 512];
+                    let mut len = 512;
+                    if RegEnumKeyExW(
+                        k,
+                        i,
+                        b.as_mut_ptr(),
+                        &mut len,
+                        null(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    ) != 0
+                    {
+                        break;
+                    }
+                    let id = data_string(&b);
+                    let name = get(k, &id, "DisplayName").unwrap_or_default();
+                    if !name.to_lowercase().contains("mumu") {
+                        continue;
+                    }
+                    if let Some(path) = get(k, &id, "InstallLocation") {
+                        paths.push(PathBuf::from(path.trim_matches('"')));
+                    }
+                    if let Some(icon) = get(k, &id, "DisplayIcon") {
+                        let file =
+                            PathBuf::from(icon.split(',').next().unwrap_or("").trim_matches('"'));
+                        if let Some(parent) = file.parent() {
+                            paths.push(parent.to_path_buf())
+                        }
+                    }
+                }
+                RegCloseKey(k);
+            }
+        }
+    }
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(d) = env::var_os(key) {
+            for base in ["Netease", "NetEase Games", "", "Programs\\Netease"] {
+                for sub in [
+                    "MuMuPlayerGlobal-12.0",
+                    "MuMuPlayer-12.0",
+                    "MuMuPlayerGlobal",
+                    "MuMuPlayer",
+                ] {
+                    paths.push(PathBuf::from(&d).join(base).join(sub));
+                }
+            }
+        }
+    }
+    paths
+}
+fn named(file: &Path) -> bool {
+    file.is_absolute()
+        && file
+            .file_name()
+            .and_then(|x| x.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("MuMuManager.exe"))
+        && !file.to_string_lossy().starts_with(r"\\")
+        && file.is_file()
+}
+pub fn find() -> Option<PathBuf> {
+    if let Some(f) = root()
+        .ok()
+        .and_then(|p| fs::read_to_string(p.join("manager.txt")).ok())
+        .map(PathBuf::from)
+        .filter(|f| named(f))
+    {
+        return Some(f);
+    }
+    for base in install_paths() {
+        for sub in ["", "nx_main", "shell", "shell\\bin", "shell\\sdk"] {
+            let target = base.join(sub).join("MuMuManager.exe");
+            if named(&target) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+pub fn select(hwnd: HWND) -> Option<PathBuf> {
+    unsafe {
+        let mut buf = [0u16; 4096];
+        let mut dlg: OPENFILENAMEW = zeroed();
+        let filter = wide("Диспетчер MuMu (MuMuManager.exe)\0MuMuManager.exe\0");
+        let title = wide("Выберите MuMuManager.exe в папке установленного MuMuPlayer");
+        dlg.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        dlg.hwndOwner = hwnd;
+        dlg.lpstrFile = buf.as_mut_ptr();
+        dlg.nMaxFile = buf.len() as u32;
+        dlg.lpstrTitle = title.as_ptr();
+        dlg.lpstrFilter = filter.as_ptr();
+        dlg.Flags = OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_DONTADDTORECENT;
+        if GetOpenFileNameW(&mut dlg) == 0 {
+            return None;
+        }
+        Some(PathBuf::from(data_string(&buf)))
+    }
+}
+// Use the signer of the validated Authenticode chain. Never search PATH,
+// run the download stub, request administrator rights or hand input to cmd.
+fn signer(path: &Path) -> Option<String> {
+    unsafe {
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut file: WINTRUST_FILE_INFO = zeroed();
+        file.cbStruct = size_of::<WINTRUST_FILE_INFO>() as u32;
+        file.pcwszFilePath = name.as_ptr();
+        let mut trust: WINTRUST_DATA = zeroed();
+        trust.cbStruct = size_of::<WINTRUST_DATA>() as u32;
+        trust.dwUIChoice = WTD_UI_NONE;
+        trust.dwUnionChoice = WTD_CHOICE_FILE;
+        trust.Anonymous.pFile = &mut file;
+        trust.dwStateAction = WTD_STATEACTION_VERIFY;
+        trust.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+        let mut guid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let ok = WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &mut guid,
+            (&mut trust as *mut WINTRUST_DATA).cast(),
+        ) == 0;
+        let mut result = None;
+        if ok && !trust.hWVTStateData.is_null() {
+            let provider = WTHelperProvDataFromStateData(trust.hWVTStateData);
+            if !provider.is_null() {
+                let chain = WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
+                if !chain.is_null() {
+                    let cert = WTHelperGetProvCertFromChain(chain, 0);
+                    if !cert.is_null() && !(*cert).pCert.is_null() {
+                        let mut name = [0u16; 512];
+                        if CertGetNameStringW(
+                            (*cert).pCert,
+                            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                            0,
+                            null(),
+                            name.as_mut_ptr(),
+                            512,
+                        ) > 1
+                        {
+                            result = Some(data_string(&name));
+                        }
+                    }
+                }
+            }
+        }
+        trust.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(
+            INVALID_HANDLE_VALUE,
+            &mut guid,
+            (&mut trust as *mut WINTRUST_DATA).cast(),
+        );
+        result
+    }
+}
+pub struct Exe(PathBuf);
+impl Exe {
+    pub fn open(path: PathBuf) -> Res<Self> {
+        if !named(&path) {
+            return Err("Нужен MuMuManager.exe из папки установленного MuMuPlayer.".into());
+        }
+        if !is_netease(&path) {
+            return Err("Не подтверждена подпись NetEase у MuMuManager.exe. Проверьте путь и обновите MuMu из официального источника.".into());
+        }
+        let dir = root()?;
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = fs::write(dir.join("manager.txt"), path.to_string_lossy().as_bytes());
+        }
+        Ok(Self(path))
+    }
+}
+impl Exe {
+    fn raw(&self, args: &[&str], timeout: u64) -> Res<Vec<u8>> {
+        let mut proc = Command::new(&self.0)
+            .args(args)
+            .current_dir(self.0.parent().unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|_| "Windows не смогла запустить MuMuManager.exe.")?;
+        let out = proc.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut raw = Vec::new();
+            if out.take(1_048_576).read_to_end(&mut raw).is_ok() {
+                let _ = tx.send(raw);
+            }
+        });
+        let start = Instant::now();
+        loop {
+            if let Some(status) = proc
+                .try_wait()
+                .map_err(|_| "Ошибка чтения состояния MuMu.")?
+            {
+                if !status.success() {
+                    return Err(
+                        "MuMuManager отклонил команду. Проверьте основной экземпляр № 0.".into(),
+                    );
+                }
+                let raw = match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(bytes) => bytes,
+                    Err(_) if args.first() == Some(&"control") && args.contains(&"launch") => {
+                        return Ok(Vec::new())
+                    }
+                    Err(_) => return Err("Нет ответа от MuMuManager.".into()),
+                };
+                return Ok(raw);
+            }
+            if start.elapsed() > Duration::from_secs(timeout) {
+                let _ = proc.kill();
+                let _ = proc.wait();
+                return Err("MuMuManager не отвечает. Повторите после запуска MuMu.".into());
+            }
+            thread::sleep(Duration::from_millis(70));
+        }
+    }
+}
+
+impl Manager for Exe {
+    fn optimize_new_vm(&self, pid: u32) -> bool {
+        unthrottle_vm(pid, &self.0)
+    }
+    fn call(&self, args: &[&str]) -> Res<Value> {
+        let raw = self.raw(args, 24)?;
+        let result = parse(&raw);
+        if args.first() == Some(&"control")
+            && !args.contains(&"info")
+            && result.is_err()
+            && !raw.iter().any(|b| *b == b'{')
+        {
+            // Some builds acknowledge launches in text. run() checks the VM and app state separately.
+            return Ok(Value::Null);
+        }
+        return result;
+    }
+}
+/// Request only timestamps for the confirmed game surface. No connect,
+/// permission, debug property, reset or write commands are issued.
+fn sample_game(manager: Option<PathBuf>) -> crate::frames::Frames {
+    let mut frames = crate::frames::Frames::default();
+    let Some(path) = manager else { return frames };
+    if !named(&path) || !is_netease(&path) {
+        return frames;
+    }
+    let exe = Exe(path);
+    let status = |args: &[&str]| exe.raw(args, 3).ok().and_then(|b| parse(&b).ok());
+    if !status(&["info", "-v", "0"]).is_some_and(|v| {
+        matches!(
+            v["is_android_started"].to_string().trim_matches('"'),
+            "true" | "1"
+        )
+    }) {
+        return frames;
+    }
+    if !status(&[
+        "control",
+        "-v",
+        "0",
+        "app",
+        "info",
+        "-pkg",
+        crate::core::BLACK,
+    ])
+    .is_some_and(|v| v["state"] == "running")
+    {
+        return frames;
+    }
+    let adb = |command: &str| {
+        exe.raw(&["adb", "-v", "0", "-c", command], 3)
+            .ok()
+            .map(|b| crate::frames::text(&b))
+    };
+    let Some(list) = adb("shell dumpsys SurfaceFlinger --list") else {
+        return frames;
+    };
+    let Some(name) = crate::frames::layer(&list) else {
+        return frames;
+    };
+    let command = format!("shell dumpsys SurfaceFlinger --latency '{name}'");
+    let start = Instant::now();
+    for offset in [0_u32, 5, 10, 15, 20, 25] {
+        thread::sleep(Duration::from_secs(offset.into()).saturating_sub(start.elapsed()));
+        let Some(data) = adb(&command) else { break };
+        frames.record(offset, &data);
+    }
+    frames
+}
+
+pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> {
+    use windows_sys::Win32::System::{
+        Performance::*,
+        ProcessStatus::*,
+        Threading::{GetCurrentProcess, GetSystemTimes},
+    };
+    fn times() -> Option<(u64, u64)> {
+        unsafe {
+            let (mut i, mut k, mut u) = (zeroed(), zeroed(), zeroed());
+            let val =
+                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) + u64::from(t.dwLowDateTime);
+            (GetSystemTimes(&mut i, &mut k, &mut u) != 0).then(|| (val(i), val(k) + val(u)))
+        }
+    }
+    let mut min_avail = u64::MAX;
+    let mut cpu_peak = 0.;
+    let mut cpu_sum = 0.;
+    let mut count = 0;
+    let mut disk: Option<f64> = None;
+    let mut working = 0;
+    let (mut q, mut counter) = (0, 0);
+    unsafe {
+        if PdhOpenQueryW(null(), 0, &mut q) == 0
+            && PdhAddEnglishCounterW(
+                q,
+                wide(r"\PhysicalDisk(_Total)\% Idle Time").as_ptr(),
+                0,
+                &mut counter,
+            ) == 0
+        {
+            PdhCollectQueryData(q);
+        }
+    }
+    let android = thread::spawn(move || sample_game(selected));
+    let mut prev = times();
+    let mut rows = vec![
+        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib".to_string(),
+    ];
+    for n in 1..=30 {
+        progress(&format!(
+            "Проверка ПК · {} с. Переключитесь в игру и проедьте обычный маршрут.",
+            31 - n
+        ));
+        thread::sleep(Duration::from_secs(1));
+        let next = times();
+        let cpu = prev.zip(next).and_then(|((i, t), (j, v))| {
+            if v <= t {
+                return None;
+            }
+            let pct = (100. - 100. * (j.saturating_sub(i)) as f64 / (v - t) as f64).clamp(0., 100.);
+            count += 1;
+            cpu_sum += pct;
+            cpu_peak = f64::max(cpu_peak, pct);
+            Some(pct.round() as u32)
+        });
+        prev = next;
+        let mut busy = None;
+        let mut free = None;
+        unsafe {
+            let mut r: MEMORYSTATUSEX = zeroed();
+            r.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut r) != 0 {
+                min_avail = min_avail.min(r.ullAvailPhys / 1048576);
+                free = Some(r.ullAvailPhys / 1048576)
+            }
+            let mut pm: PROCESS_MEMORY_COUNTERS = zeroed();
+            if GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut pm,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ) != 0
+            {
+                working = pm.WorkingSetSize / 1024
+            }
+            let mut value: PDH_FMT_COUNTERVALUE = zeroed();
+            if counter != 0
+                && PdhCollectQueryData(q) == 0
+                && PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut value) == 0
+                && value.CStatus <= 1
+            {
+                let b = (100. - value.Anonymous.doubleValue).clamp(0., 100.);
+                if b.is_finite() {
+                    disk = Some(disk.unwrap_or(0.).max(b));
+                    busy = Some(b.round() as u32)
+                }
+            }
+        }
+        rows.push(format!(
+            "{n},{},{},{},{working}",
+            cpu.map(|v| v.to_string()).unwrap_or_default(),
+            free.map(|v| v.to_string()).unwrap_or_default(),
+            busy.map(|v| v.to_string()).unwrap_or_default()
+        ));
+    }
+    if q != 0 {
+        unsafe {
+            PdhCloseQuery(q);
+        }
+    }
+    let dir = root()?;
+    let frames = android.join().unwrap_or_default();
+    fs::create_dir_all(&dir)
+        .and_then(|_| fs::write(dir.join("frames.csv"), frames.csv()))
+        .and_then(|_| fs::write(dir.join("load.csv"), rows.join("\r\n")))
+        .map_err(|_| "Не удалось сохранить локальный отчёт.")?;
+    let cpu = if count == 0 {
+        "н/д".into()
+    } else {
+        format!("{:.0}% (пик {cpu_peak:.0}%)", cpu_sum / (count as f64))
+    };
+    let d = disk.map(|x| format!("{x:.0}%")).unwrap_or("н/д".into());
+    let ram = if min_avail == u64::MAX {
+        "н/д".to_string()
+    } else {
+        format!("{min_avail} МБ")
+    };
+    let rendered = frames
+        .summary()
+        .map(|(fps, p95, _)| format!("Игра в Android · {fps:.1} FPS · P95 {p95:.1} мс"))
+        .unwrap_or_else(|| "Игра · нет данных о кадрах".into());
+    Ok(format!("{rendered}   ·   ЦП {cpu}\nДиск до {d}  ·  Свободно от {ram}  ·  %LOCALAPPDATA%\\RuiLaunch"))
+}
+
+// Windows only. In an explicitly optimized, newly launched session on AC,
+// remove an explicit EcoQoS execution-speed restriction if one was found.
+// The change lives on this MuMu process only and disappears when it exits.
+// No priority changes, affinity changes, global power plan or system writes.
+fn unthrottle_vm(pid: u32, manager: &Path) -> bool {
+    use windows_sys::Win32::System::Threading::*;
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let mut power: SYSTEM_POWER_STATUS = zeroed();
+        if GetSystemPowerStatus(&mut power) == 0 || power.ACLineStatus != 1 {
+            return false;
+        }
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            return false;
+        }
+        let result = (|| -> Option<bool> {
+            let mut buf = [0u16; 4096];
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
+                return None;
+            }
+            let vm = PathBuf::from(data_string(&buf));
+            let exe = vm.file_name()?.to_str()?.to_lowercase();
+            if !matches!(
+                exe.as_str(),
+                "mumuvmmheadless.exe" | "mumuheadless.exe" | "nemuheadless.exe"
+            ) {
+                return None;
+            }
+            let dir = manager.parent()?;
+            let base = if matches!(
+                dir.file_name()?.to_str()?.to_lowercase().as_str(),
+                "shell" | "nx_main"
+            ) {
+                dir.parent()?
+            } else {
+                dir
+            };
+            if !vm
+                .canonicalize()
+                .ok()?
+                .starts_with(base.canonicalize().ok()?)
+            {
+                return None;
+            }
+            let mut s = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: 0,
+                StateMask: 0,
+            };
+            let size = size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
+            let flag = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            if GetProcessInformation(
+                h,
+                ProcessPowerThrottling,
+                (&mut s as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+                size,
+            ) == 0
+                || s.ControlMask & s.StateMask & flag == 0
+            {
+                return None;
+            }
+            if !is_netease(&vm) {
+                return None;
+            }
+            s.StateMask &= !flag;
+            if SetProcessInformation(
+                h,
+                ProcessPowerThrottling,
+                (&s as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                size,
+            ) == 0
+            {
+                return None;
+            }
+            Some(
+                GetProcessInformation(
+                    h,
+                    ProcessPowerThrottling,
+                    (&mut s as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+                    size,
+                ) != 0
+                    && s.StateMask & flag == 0,
+            )
+        })();
+        CloseHandle(h);
+        result.unwrap_or(false)
+    }
+}
+fn is_netease(p: &Path) -> bool {
+    let publisher = signer(p).unwrap_or_default().to_lowercase();
+    publisher.contains("netease") || publisher.contains("网易") || publisher.contains("net ease")
+}

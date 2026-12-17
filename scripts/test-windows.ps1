@@ -1,0 +1,48 @@
+$ErrorActionPreference = 'Stop'
+$exe = (Resolve-Path 'target/release/RuiLaunch.exe').Path
+$report = New-Item 'qa-results' -ItemType Directory -Force
+$env:LOCALAPPDATA = Join-Path $report.FullName 'fixture'
+New-Item $env:LOCALAPPDATA -ItemType Directory -Force | Out-Null
+$diag = Join-Path $env:LOCALAPPDATA 'RuiLaunch/load.csv'
+if (Test-Path $diag) { throw 'Use an empty fixture directory' }
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WindowCheck {
+  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr w, uint msg, UIntPtr param, IntPtr data);
+  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr w, int id);
+}
+'@
+$p = Start-Process -FilePath $exe -PassThru
+try {
+  if (!$p.WaitForInputIdle(20000)) { throw 'Did not enter GUI message loop' }
+  $until = (Get-Date).AddSeconds(18)
+  do {
+    Start-Sleep -Milliseconds 250
+    $p.Refresh()
+    if ($p.HasExited) { throw 'Launcher exited at startup' }
+  } while ($p.MainWindowHandle -eq 0 -and (Get-Date) -lt $until)
+  $hwnd = $p.MainWindowHandle
+  if (!$hwnd -or $p.MainWindowTitle -notmatch 'RuiLaunch' -or !$p.Responding) { throw 'No responsive launcher' }
+  101..107 | ForEach-Object {
+    if ([WindowCheck]::GetDlgItem($hwnd,$_) -eq [IntPtr]::Zero) { throw "Missing control $_" }
+  }
+  $title=$p.MainWindowTitle
+  $rss=$p.WorkingSet64
+  $again=Start-Process -FilePath $exe -PassThru
+  if (!$again.WaitForExit(8000)) { $again.Kill(); throw 'Duplicate window' }
+  if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]106,[IntPtr]::Zero)) { throw 'Diagnostics dispatch failed' }
+  $limit = (Get-Date).AddSeconds(65)
+  do { Start-Sleep -Milliseconds 700; $p.Refresh() } while (!(Test-Path $diag) -and (Get-Date) -lt $limit -and !$p.HasExited)
+  if (!(Test-Path $diag)) { throw 'No monitor output' }
+  $rows=@(Import-Csv $diag)
+  if ($rows.Count -ne 30 -or $rows[-1].second -ne '30' -or [int]$rows[-1].available_mb -lt 1) {throw 'Invalid monitor readings'}
+  if (!$p.Responding) { throw 'Window froze' }
+  $summary = [ordered]@{title=$title;windows=$true;controls=7;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
+  $summary | ConvertTo-Json | Tee-Object -FilePath (Join-Path $report.FullName 'result.json')
+} finally {
+  if (!$p.HasExited) {
+    $null=$p.CloseMainWindow()
+    if (!$p.WaitForExit(8000)) { $p.Kill(); throw 'Window did not close normally' }
+  }
+}
