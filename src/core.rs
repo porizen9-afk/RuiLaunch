@@ -26,22 +26,22 @@ pub struct Profile {
     pub fps: u32,
     pub cores: u32,
     pub gb: u32,
-    pub w: u32,
-    pub h: u32,
-    pub dpi: u32,
+    pub resolution: Option<(u32, u32, u32)>,
 }
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum Mode {
     Auto,
     Steady,
     Fast,
+    Balanced,
 }
 impl Mode {
     pub fn next(self) -> Self {
         match self {
             Self::Auto => Self::Steady,
             Self::Steady => Self::Fast,
-            Self::Fast => Self::Auto,
+            Self::Fast => Self::Balanced,
+            Self::Balanced => Self::Auto,
         }
     }
     pub fn label(self) -> &'static str {
@@ -49,26 +49,27 @@ impl Mode {
             Self::Auto => "Авто",
             Self::Steady => "Ровный",
             Self::Fast => "720p",
+            Self::Balanced => "648p",
         }
     }
 }
 /// Choose a cadence near the stated floor of 40 frames/sec. This is a cap, not measured FPS.
-pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Profile {
+pub fn plan(cores: u32, ram_mb: u64, _battery: bool, hz: u32, mode: Mode) -> Profile {
     let low = ram_mb < 6100;
     let actual = if (48..=500).contains(&hz) { hz } else { 60 };
     let stable = (actual as f64 / ((actual as f64 / 40.0).round().max(2.0))).round() as u32;
     let stable = stable.clamp(30, 48);
     let fps = match mode {
         Mode::Steady => stable,
-        Mode::Fast => 60,
+        Mode::Fast | Mode::Balanced => 60,
 
         Mode::Auto => 60,
     };
-    let (w, h, dpi) = if mode == Mode::Steady || (mode == Mode::Auto && (ram_mb < 8900 || battery))
-    {
-        (960, 540, 180)
-    } else {
-        (1280, 720, 240)
+    let resolution = match mode {
+        Mode::Auto => None,
+        Mode::Steady => Some((960, 540, 180)),
+        Mode::Fast => Some((1280, 720, 240)),
+        Mode::Balanced => Some((1152, 648, 216)),
     };
     Profile {
         fps,
@@ -80,9 +81,7 @@ pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Prof
         } else {
             3
         },
-        w,
-        h,
-        dpi,
+        resolution,
     }
 }
 pub trait Manager {
@@ -323,15 +322,24 @@ pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
             ],
             format!("{} ядра, {} ГБ", p.cores, p.gb),
         ),
-        (
-            vec![
-                (W, p.w.to_string()),
-                (H, p.h.to_string()),
-                (DPI, p.dpi.to_string()),
-                (MODE, "custom".into()),
-            ],
-            format!("{}×{}", p.w, p.h),
-        ),
+        match p.resolution {
+            Some((w, h, dpi)) => (
+                vec![
+                    (W, w.to_string()),
+                    (H, h.to_string()),
+                    (DPI, dpi.to_string()),
+                    (MODE, "custom".into()),
+                ],
+                format!("{w}×{h}"),
+            ),
+            None => (
+                [W, H, DPI, MODE]
+                    .into_iter()
+                    .map(|k| (k, saved.get(k).cloned().unwrap_or_default()))
+                    .collect(),
+                "исходное разрешение".into(),
+            ),
+        },
     ];
     // MuMu supports repeated -k and -val. Normal launches need one write and
     // one readback, not a series of processes for each individual setting.

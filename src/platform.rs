@@ -345,44 +345,40 @@ impl Manager for Exe {
 /// permission, debug property, reset or write commands are issued.
 fn sample_game(manager: Option<PathBuf>) -> crate::frames::Frames {
     let mut frames = crate::frames::Frames::default();
+    frames.reason = "MuMu не найден";
     let Some(path) = manager else { return frames };
     if !named(&path) || !is_netease(&path) {
+        frames.reason = "MuMu не проверен";
         return frames;
     }
     let exe = Exe(path);
-    let status = |args: &[&str]| exe.raw(args, 3).ok().and_then(|b| parse(&b).ok());
-    if !status(&["info", "-v", "0"]).is_some_and(|v| {
-        matches!(
-            v["is_android_started"].to_string().trim_matches('"'),
-            "true" | "1"
-        )
-    }) {
-        return frames;
-    }
-    if !status(&[
-        "control",
-        "-v",
-        "0",
-        "app",
-        "info",
-        "-pkg",
-        crate::core::BLACK,
-    ])
-    .is_some_and(|v| v["state"] == "running")
-    {
-        return frames;
-    }
+    // Allow time to return to the game. Identify it by its exact surface,
+    // since manager versions report different application state strings.
+    thread::sleep(Duration::from_secs(3));
     let adb = |command: &str| {
         exe.raw(&["adb", "-v", "0", "-c", command], 3)
             .ok()
             .map(|b| crate::frames::text(&b))
     };
-    let Some(list) = adb("shell dumpsys SurfaceFlinger --list") else {
-        return frames;
-    };
-    let Some(name) = crate::frames::layer(&list) else {
-        return frames;
-    };
+    let mut surface = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_secs(2));
+        }
+        let Some(list) =
+            adb("shell dumpsys SurfaceFlinger --list").filter(|s| !s.trim().is_empty())
+        else {
+            frames.reason = "Нет ответа ADB";
+            continue;
+        };
+        frames.reason = "Слой игры не найден";
+        if let Some(name) = crate::frames::layer(&list) {
+            surface = Some(name.to_owned());
+            break;
+        }
+    }
+    let Some(name) = surface else { return frames };
+    frames.reason = "Мало данных о кадрах";
     let command = format!("shell dumpsys SurfaceFlinger --latency '{name}'");
     let start = Instant::now();
     for offset in [0_u32, 5, 10, 15, 20, 25] {
@@ -512,7 +508,7 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
     let rendered = frames
         .summary()
         .map(|(fps, p95, _)| format!("Игра в Android · {fps:.1} FPS · P95 {p95:.1} мс"))
-        .unwrap_or_else(|| "Игра · нет данных о кадрах".into());
+        .unwrap_or_else(|| format!("Игра · {}", frames.reason));
     Ok(format!("{rendered}   ·   ЦП {cpu}\nДиск до {d}  ·  Свободно от {ram}  ·  %LOCALAPPDATA%\\RuiLaunch"))
 }
 

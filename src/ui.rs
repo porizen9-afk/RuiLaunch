@@ -333,7 +333,14 @@ impl Canvas {
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
         for (x, w, t, v) in [
-            (206, 211, "Разрешение", format!("{} × {}", p.w, p.h)),
+            (
+                206,
+                211,
+                "Разрешение",
+                p.resolution
+                    .map(|(w, h, _)| format!("{w} × {h}"))
+                    .unwrap_or_else(|| "Исходное".into()),
+            ),
             (
                 427,
                 247,
@@ -463,9 +470,10 @@ impl App {
             self.mode.set(self.mode.get().next());
             self.system.replace(platform::system(self.mode.get()));
             let text=match self.mode.get(){
-                Mode::Auto=>"Авто · лимит 60 FPS. Подбирает разрешение с учётом ОЗУ и питания.",
+                Mode::Auto=>"Авто · лимит 60 FPS. Возвращает разрешение из первой копии MuMu.",
                 Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
-                Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Нажмите ещё раз для режима «Авто».",
+                Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Далее 648p.",
+                Mode::Balanced=>"648p · 1152 × 648, на 19% меньше пикселей, чем в 720p. Далее «Авто».",
             };
             self.note(hwnd, text.into(), MINT);
             InvalidateRect(GetDlgItem(hwnd, 107), null(), 0);

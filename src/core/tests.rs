@@ -83,11 +83,14 @@ fn no_silent_low_cap() {
     for hz in [0, 60, 75, 90, 120, 144, 165, 240] {
         for battery in [true, false] {
             let p = plan(4, 7580, battery, hz, Mode::Auto);
-            assert_eq!((p.fps, p.cores, p.gb, p.w, p.h), (60, 2, 3, 960, 540))
+            assert_eq!((p.fps, p.cores, p.gb, p.resolution), (60, 2, 3, None))
         }
     }
     let p = plan(6, 7600, false, 120, Mode::Auto.next().next());
-    assert_eq!((p.fps, p.w, p.h, p.cores), (60, 1280, 720, 4));
+    assert_eq!(
+        (p.fps, p.resolution, p.cores),
+        (60, Some((1280, 720, 240)), 4)
+    );
     assert_eq!(Mode::Auto.next().label(), "Ровный");
 }
 #[test]
@@ -146,12 +149,12 @@ fn partial_change_rolled_back() {
         file: d.0.join("test.json"),
         identity: "a".into(),
     };
-    let result = optimize(&v, plan(4, 7580, false, 60, Mode::Auto), &b).unwrap();
+    let result = optimize(&v, plan(4, 7580, false, 60, Mode::Steady), &b).unwrap();
     assert!(!result.contains("960"));
     let actual = read(&v).unwrap();
     assert_eq!(actual[W], "1920.00000");
     assert_eq!(actual[MODE], "tablet.1");
-    assert_eq!(actual[FPS], "60");
+    assert_eq!(actual[FPS], "30");
 }
 #[test]
 fn direct_open_running() {
@@ -210,7 +213,7 @@ fn one_write_on_first_run_and_none_on_repeat() {
     };
     let p = plan(4, 7580, false, 60, Mode::Auto);
     let status = optimize(&v, p, &b).unwrap();
-    assert!(status.contains("960×540"));
+    assert!(status.contains("исходное"));
     assert_eq!(
         v.calls
             .borrow()
@@ -223,4 +226,30 @@ fn one_write_on_first_run_and_none_on_repeat() {
     v.calls.borrow_mut().clear();
     assert_eq!(optimize(&v, p, &b).unwrap(), status);
     assert_eq!(v.calls.borrow().as_slice(), ["setting -v 0 -aw"]);
+}
+
+#[test]
+fn upgrade_restores_display_only() {
+    let v = vm();
+    let d = folder("upgrade");
+    let b = Store {
+        file: d.0.join("original.json"),
+        identity: "mumu".into(),
+    };
+    let before = read(&v).unwrap();
+    for (mode, width) in [
+        (Mode::Steady, "960"),
+        (Mode::Balanced, "1152"),
+        (Mode::Auto, "1920.00000"),
+    ] {
+        optimize(&v, plan(6, 7580, false, 60, mode), &b).unwrap();
+        assert_eq!(read(&v).unwrap()[W], width);
+    }
+    let current = read(&v).unwrap();
+    for key in [MODE, W, H, DPI] {
+        assert_eq!(current[key], before[key]);
+    }
+    assert_eq!(current[FPS], "60");
+    assert_eq!(current[RAM], "3");
+    assert_eq!(current[CPU], "4");
 }

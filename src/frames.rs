@@ -67,6 +67,8 @@ pub fn layer(lines: &str) -> Option<&str> {
 
 #[derive(Default)]
 pub struct Frames {
+    #[cfg(windows)]
+    pub reason: &'static str,
     last: Option<u64>,
     intervals: Vec<(u32, u64)>,
 }
@@ -75,7 +77,7 @@ impl Frames {
     pub fn record(&mut self, sec: u32, raw: &str) {
         let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
         // SurfaceFlinger returns refresh period and three timestamps per row.
-        let Some(period) = lines.next().and_then(|v| v.parse::<u64>().ok()) else {
+        let Some(period) = lines.by_ref().take(6).find_map(|v| v.parse::<u64>().ok()) else {
             return;
         };
         if !(1_000_000..=100_000_000).contains(&period) {
@@ -169,7 +171,7 @@ mod tests {
         let mut f = Frames::default();
         f.record(0, &dump(100, 50, 16_666_667));
         assert!(f.summary().is_none());
-        f.record(10, &dump(100, 100, 16_666_667));
+        f.record(10, &format!("connected\n{}", dump(100, 100, 16_666_667)));
         f.record(20, &dump(100, 100, 16_666_667));
         f.record(30, &dump(30_000_000_000, 41, 16_666_667));
         assert_eq!(f.csv().lines().count(), 91);
