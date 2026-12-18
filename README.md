@@ -1,10 +1,14 @@
-# RuiLaunch 1.1 для Black Russia
+# RuiLaunch 1.2 для Black Russia
 
 **[Скачать RuiLaunch для Windows x64 (ZIP)](https://github.com/porizen9-afk/RuiLaunch/releases/latest/download/RuiLaunch-Win64.zip)** · [Страница выпуска и SHA-256](https://github.com/porizen9-afk/RuiLaunch/releases/latest)
 
 Распакуйте RuiLaunch-Win64.zip, закройте MuMu и запустите RuiLaunch.exe. В меню оставьте «Авто» и нажмите «Оптимизировать и играть». Архивы GitHub с пометкой Source code содержат только исходники.
 
 Переносимая программа на Rust для Windows 10 22H2 и Windows 11 x64. Работает с уже установленным основным эмулятором MuMuPlayer № 0. Программа независима от NetEase и BlackHub Games. В архиве отсутствуют игра, аккаунты и эмулятор.
+
+## Что изменилось в 1.2
+
+«Авто» использует исходное разрешение из сохранённого профиля. Добавлен вариант 648p с лимитом 60 FPS. После нажатия «Замер ПК и игры» вернитесь к игре в течение трёх секунд. Если игровая поверхность недоступна, программа повторит поиск и покажет причину отсутствия замера.
 
 ## Что изменилось в 1.1
 
