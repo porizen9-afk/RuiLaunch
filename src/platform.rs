@@ -410,22 +410,33 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
     let mut disk: Option<f64> = None;
     let mut working = 0;
     let (mut q, mut counter) = (0, 0);
+    let mut processors = Vec::new();
+    let mut peak_logical = None::<u32>;
     unsafe {
-        if PdhOpenQueryW(null(), 0, &mut q) == 0
-            && PdhAddEnglishCounterW(
+        if PdhOpenQueryW(null(), 0, &mut q) == 0 {
+            PdhAddEnglishCounterW(
                 q,
                 wide(r"\PhysicalDisk(_Total)\% Idle Time").as_ptr(),
                 0,
                 &mut counter,
-            ) == 0
-        {
+            );
+            for i in 0..thread::available_parallelism()
+                .map_or(1, |v| v.get())
+                .min(64)
+            {
+                let mut handle = 0;
+                let path = wide(&format!(r"\Processor({i})\% Processor Time"));
+                if PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut handle) == 0 {
+                    processors.push((i, handle));
+                }
+            }
             PdhCollectQueryData(q);
         }
     }
     let android = thread::spawn(move || sample_game(selected));
     let mut prev = times();
     let mut rows = vec![
-        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib".to_string(),
+        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id".to_string(),
     ];
     for n in 1..=30 {
         progress(&format!(
@@ -445,6 +456,7 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             Some(pct.round() as u32)
         });
         prev = next;
+        let mut busiest = None::<(u32, usize)>;
         let mut busy = None;
         let mut free = None;
         unsafe {
@@ -463,24 +475,44 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             {
                 working = pm.WorkingSetSize / 1024
             }
-            let mut value: PDH_FMT_COUNTERVALUE = zeroed();
-            if counter != 0
-                && PdhCollectQueryData(q) == 0
-                && PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut value) == 0
-                && value.CStatus <= 1
-            {
-                let b = (100. - value.Anonymous.doubleValue).clamp(0., 100.);
-                if b.is_finite() {
+            if q != 0 && PdhCollectQueryData(q) == 0 {
+                let read_value = |handle| {
+                    let mut value: PDH_FMT_COUNTERVALUE = zeroed();
+                    if handle == 0
+                        || PdhGetFormattedCounterValue(
+                            handle,
+                            PDH_FMT_DOUBLE,
+                            null_mut(),
+                            &mut value,
+                        ) != 0
+                        || value.CStatus > 1
+                    {
+                        return None;
+                    }
+                    let n = value.Anonymous.doubleValue;
+                    n.is_finite().then(|| n.clamp(0., 100.))
+                };
+                if let Some(idle) = read_value(counter) {
+                    let b = 100. - idle;
                     disk = Some(disk.unwrap_or(0.).max(b));
-                    busy = Some(b.round() as u32)
+                    busy = Some(b.round() as u32);
+                }
+                busiest = processors
+                    .iter()
+                    .filter_map(|&(id, h)| read_value(h).map(|v| (v.round() as u32, id)))
+                    .max();
+                if let Some((pct, _)) = busiest {
+                    peak_logical = Some(pct.max(peak_logical.unwrap_or_default()));
                 }
             }
         }
         rows.push(format!(
-            "{n},{},{},{},{working}",
+            "{n},{},{},{},{working},{},{}",
             cpu.map(|v| v.to_string()).unwrap_or_default(),
             free.map(|v| v.to_string()).unwrap_or_default(),
-            busy.map(|v| v.to_string()).unwrap_or_default()
+            busy.map(|v| v.to_string()).unwrap_or_default(),
+            busiest.map(|v| v.0.to_string()).unwrap_or_default(),
+            busiest.map(|v| v.1.to_string()).unwrap_or_default()
         ));
     }
     if q != 0 {
@@ -505,11 +537,16 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
     } else {
         format!("{min_avail} МБ")
     };
+    let logical = peak_logical
+        .map(|v| format!("Пик потока ЦП {v}%"))
+        .unwrap_or_else(|| "Потоки ЦП н/д".into());
     let rendered = frames
         .summary()
         .map(|(fps, p95, _)| format!("Игра в Android · {fps:.1} FPS · P95 {p95:.1} мс"))
         .unwrap_or_else(|| format!("Игра · {}", frames.reason));
-    Ok(format!("{rendered}   ·   ЦП {cpu}\nДиск до {d}  ·  Свободно от {ram}  ·  %LOCALAPPDATA%\\RuiLaunch"))
+    Ok(format!(
+        "{rendered}   ·   ЦП {cpu}\n{logical}  ·  Диск до {d}  ·  Свободно от {ram}  ·  load.csv"
+    ))
 }
 
 // Windows only. In an explicitly optimized, newly launched session on AC,

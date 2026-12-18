@@ -38,6 +38,8 @@ try {
   $rows=@(Import-Csv $diag)
   if ($rows.Count -ne 30 -or $rows[-1].second -ne '30' -or [int]$rows[-1].available_mb -lt 1) {throw 'Invalid monitor readings'}
   if (!$p.Responding) { throw 'Window froze' }
+  $logical = @($rows | Where-Object { $_.max_logical_cpu_percent -match '^([0-9]{1,2}|100)$' -and $_.logical_cpu_id -match '^[0-9]+$' })
+  if ($logical.Count -lt 1) {throw 'No logical CPU data'}
   $summary = [ordered]@{title=$title;windows=$true;controls=7;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
   $summary | ConvertTo-Json | Tee-Object -FilePath (Join-Path $report.FullName 'result.json')
 } finally {
