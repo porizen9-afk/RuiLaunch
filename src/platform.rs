@@ -572,35 +572,7 @@ fn unthrottle_vm(pid: u32, manager: &Path) -> bool {
             return false;
         }
         let result = (|| -> Option<bool> {
-            let mut buf = [0u16; 4096];
-            let mut len = buf.len() as u32;
-            if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
-                return None;
-            }
-            let vm = PathBuf::from(data_string(&buf));
-            let exe = vm.file_name()?.to_str()?.to_lowercase();
-            if !matches!(
-                exe.as_str(),
-                "mumuvmmheadless.exe" | "mumuheadless.exe" | "nemuheadless.exe"
-            ) {
-                return None;
-            }
-            let dir = manager.parent()?;
-            let base = if matches!(
-                dir.file_name()?.to_str()?.to_lowercase().as_str(),
-                "shell" | "nx_main"
-            ) {
-                dir.parent()?
-            } else {
-                dir
-            };
-            if !vm
-                .canonicalize()
-                .ok()?
-                .starts_with(base.canonicalize().ok()?)
-            {
-                return None;
-            }
+            check_vm(h, manager)?;
             let mut s = PROCESS_POWER_THROTTLING_STATE {
                 Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 ControlMask: 0,
@@ -618,9 +590,7 @@ fn unthrottle_vm(pid: u32, manager: &Path) -> bool {
             {
                 return None;
             }
-            if !is_netease(&vm) {
-                return None;
-            }
+
             s.StateMask &= !flag;
             if SetProcessInformation(
                 h,
@@ -648,4 +618,113 @@ fn unthrottle_vm(pid: u32, manager: &Path) -> bool {
 fn is_netease(p: &Path) -> bool {
     let publisher = signer(p).unwrap_or_default().to_lowercase();
     publisher.contains("netease") || publisher.contains("网易") || publisher.contains("net ease")
+}
+
+unsafe fn check_vm(h: HANDLE, manager: &Path) -> Option<()> {
+    use windows_sys::Win32::System::Threading::*;
+    let mut buf = [0u16; 4096];
+    let mut len = buf.len() as u32;
+    if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
+        return None;
+    }
+    let vm = PathBuf::from(data_string(&buf));
+    let exe = vm.file_name()?.to_str()?.to_lowercase();
+    if !matches!(
+        exe.as_str(),
+        "mumuvmmheadless.exe" | "mumuheadless.exe" | "nemuheadless.exe"
+    ) {
+        return None;
+    }
+    let dir = manager.parent()?;
+    let base = if matches!(
+        dir.file_name()?.to_str()?.to_lowercase().as_str(),
+        "shell" | "nx_main"
+    ) {
+        dir.parent()?
+    } else {
+        dir
+    };
+    if !vm
+        .canonicalize()
+        .ok()?
+        .starts_with(base.canonicalize().ok()?)
+    {
+        return None;
+    }
+
+    is_netease(&vm).then_some(())
+}
+use windows_sys::Win32::System::Threading::{
+    GetPriorityClass, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+};
+pub struct Focus(isize);
+impl Drop for Focus {
+    fn drop(&mut self) {
+        unsafe {
+            let h = self.0 as HANDLE;
+            if GetPriorityClass(h) == ABOVE_NORMAL_PRIORITY_CLASS {
+                SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
+            }
+            CloseHandle(h);
+        }
+    }
+}
+pub fn focus(path: PathBuf) -> Res<Focus> {
+    use windows_sys::Win32::System::Threading::*;
+    let m = Exe::open(path)?;
+    let pid = crate::core::game_pid(&m)?;
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            return Err("Windows не разрешила доступ к процессу MuMu.".into());
+        }
+        if check_vm(h, &m.0).is_none()
+            || GetPriorityClass(h) != NORMAL_PRIORITY_CLASS
+            || crate::core::game_pid(&m).ok() != Some(pid)
+            || SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS) == 0
+        {
+            CloseHandle(h);
+            return Err(
+                "Не удалось подтвердить процесс MuMu с обычным приоритетом или изменить приоритет."
+                    .into(),
+            );
+        }
+        Ok(Focus(h as isize))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn focus_restores_child_priority() {
+    use windows_sys::Win32::System::Threading::*;
+    let mut child = Command::new("where.exe")
+        .arg("/?")
+        .stdout(Stdio::null())
+        .creation_flags(CREATE_SUSPENDED | NORMAL_PRIORITY_CLASS)
+        .spawn()
+        .unwrap();
+    let result = unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            child.id(),
+        );
+        let guard = Focus(handle as isize);
+        let set = SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS);
+        let changed = GetPriorityClass(handle);
+        drop(guard);
+        use std::os::windows::io::AsRawHandle;
+        (set, changed, GetPriorityClass(child.as_raw_handle()))
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_ne!(result.0, 0);
+    assert_eq!(
+        (result.1, result.2),
+        (ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS)
+    );
 }

@@ -28,9 +28,10 @@ const RED: u32 = 0xff5948;
 const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
-const IDS: [(i32, &str, i32, i32, i32, i32); 7] = [
+const IDS: [(i32, &str, i32, i32, i32, i32); 8] = [
     (101, "Оптимизировать и играть", 26, 411, 421, 54),
-    (102, "Google Play", 457, 411, 217, 54),
+    (102, "Google Play", 457, 411, 114, 54),
+    (108, "Фокус", 580, 411, 94, 54),
     (103, "Выбрать MuMu", 15, 477, 143, 36),
     (104, "Без изменений", 165, 477, 144, 36),
     (105, "Вернуть настройки", 502, 477, 180, 36),
@@ -38,10 +39,12 @@ const IDS: [(i32, &str, i32, i32, i32, i32); 7] = [
     (107, "Режим", 26, 265, 170, 76),
 ];
 enum Status {
+    Focused(Res<platform::Focus>),
     Progress(String),
     Done(Res<Outcome>),
 }
 struct App {
+    focus: RefCell<Option<platform::Focus>>,
     mode: Cell<Mode>,
     dpi: i32,
     vm: RefCell<Option<PathBuf>>,
@@ -369,6 +372,11 @@ impl Canvas {
         let Some(&(id, label, _, _, w, h)) = IDS.iter().find(|t| t.0 == d.CtlID as i32) else {
             return;
         };
+        let label = if id == 108 && a.focus.borrow().is_some() {
+            "Снять"
+        } else {
+            label
+        };
         let primary = id == 101;
         let disabled = d.itemState & ODS_DISABLED != 0;
         let down = d.itemState & ODS_SELECTED != 0;
@@ -394,7 +402,7 @@ impl Canvas {
             }
             return;
         }
-        if primary || id == 102 || down {
+        if primary || id == 102 || id == 108 || down {
             self.panel(
                 0,
                 0,
@@ -473,10 +481,34 @@ impl App {
                 Mode::Auto=>"Авто · лимит 60 FPS. Возвращает разрешение из первой копии MuMu.",
                 Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
                 Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Далее 648p.",
-                Mode::Balanced=>"648p · 1152 × 648, на 19% меньше пикселей, чем в 720p. Далее «Авто».",
+                Mode::Balanced=>"648p · 1152 × 648, на 19% меньше пикселей, чем в 720p. Далее 90 FPS.",
+Mode::Turbo=>"Пробный лимит 90 FPS с исходным разрешением. Возможен дополнительный нагрев.",
             };
             self.note(hwnd, text.into(), MINT);
             InvalidateRect(GetDlgItem(hwnd, 107), null(), 0);
+            return;
+        }
+        if id == 108 {
+            if self.focus.borrow_mut().take().is_some() {
+                self.note(
+                    hwnd,
+                    "Фокус выключен. Запрошен возврат обычного приоритета.".into(),
+                    MINT,
+                );
+                InvalidateRect(GetDlgItem(hwnd, 108), null(), 0);
+                return;
+            }
+            let Some(path) = self.vm.borrow().clone().or_else(|| platform::select(hwnd)) else {
+                return;
+            };
+            let (tx, rx) = channel();
+            self.rx.replace(Some(rx));
+            self.lock(hwnd, true);
+            SetTimer(hwnd, 1, 150, None);
+            self.note(hwnd, "Ищу Black Russia в MuMu № 0…".into(), MINT);
+            std::thread::spawn(move || {
+                let _ = tx.send(Status::Focused(platform::focus(path)));
+            });
             return;
         }
         if id == 106 {
@@ -569,9 +601,16 @@ impl App {
                     KillTimer(hwnd, 1);
                     self.rx.replace(None);
                     match done {
+                        Ok(Status::Focused(Ok(guard))) => {
+                            self.focus.replace(Some(guard));
+                            offer_close(hwnd);
+                            self.note(hwnd,"Фокус включён · приоритет MuMu выше обычного. Сверните RuiLaunch. Для отмены нажмите «Снять».".into(),MINT);
+                            InvalidateRect(GetDlgItem(hwnd, 108), null(), 0);
+                        }
+                        Ok(Status::Focused(Err(e))) => self.note(hwnd, e, RED),
                         Ok(Status::Done(Ok(out))) => {
                             let mut message = out.message;
-                            if out.auto_exit {
+                            if out.auto_exit && self.focus.borrow().is_none() {
                                 message.push_str("  Игра запущена. Лаунчер закроется через 6 с.");
                                 SetTimer(hwnd, 2, 6000, None);
                             }
@@ -635,7 +674,10 @@ impl App {
             WM_CLOSE if self.rx.borrow().is_some() => {
                 ShowWindow(hwnd, SW_MINIMIZE);
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                self.focus.borrow_mut().take();
+                PostQuitMessage(0)
+            }
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
         0
@@ -695,6 +737,7 @@ pub fn show() {
             "Выберите MuMuManager.exe из папки установленного MuMuPlayer. Обычно он лежит в nx_main или shell."
         };
         let app = App {
+            focus: RefCell::new(None),
             mode: Cell::new(Mode::Auto),
             dpi,
             vm: RefCell::new(vm),
@@ -755,5 +798,63 @@ pub fn show() {
             }
         }
         CloseHandle(single);
+    }
+}
+
+unsafe fn candidate(window: HWND) -> Option<(u32, String)> {
+    use windows_sys::Win32::System::Threading::*;
+    if IsWindowVisible(window) == 0 || !GetWindow(window, GW_OWNER).is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(window, &mut pid);
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if h.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 4096];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+    CloseHandle(h);
+    if ok == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe = std::path::Path::new(&path)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "chrome.exe" | "msedge.exe" | "telegram.exe" | "discord.exe" | "firefox.exe"
+    )
+    .then_some((pid, exe))
+}
+unsafe fn offer_close(parent: HWND) {
+    type List = Vec<(HWND, u32, String)>;
+    unsafe extern "system" fn collect(w: HWND, data: LPARAM) -> BOOL {
+        if let Some((pid, name)) = candidate(w) {
+            (*(data as *mut List)).push((w, pid, name));
+        }
+        1
+    }
+    let mut list = List::new();
+    EnumWindows(Some(collect), (&mut list as *mut List) as LPARAM);
+    for (w, pid, name) in list {
+        let mut title = [0u16; 128];
+        let n = GetWindowTextW(w, title.as_mut_ptr(), 128).max(0) as usize;
+        let msg=format!("Закрыть окно {name}?\n{}\n\nСначала сохраните работу. Приложение может остаться в трее. Отмена пропустит остальные окна.",String::from_utf16_lossy(&title[..n]));
+        match MessageBoxW(
+            parent,
+            wide(&msg).as_ptr(),
+            wide("RuiLaunch · Фокус").as_ptr(),
+            MB_YESNOCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION,
+        ) {
+            IDYES if candidate(w) == Some((pid, name.clone())) => {
+                PostMessageW(w, WM_CLOSE, 0, 0);
+            }
+            IDCANCEL => break,
+            _ => {}
+        }
     }
 }

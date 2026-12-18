@@ -26,7 +26,7 @@ impl Manager for Vm {
         self.calls.borrow_mut().push(args.join(" "));
         Ok(match args {
             ["info", ..] => {
-                json!({"index":"0","is_process_started":self.online.get(),"is_android_started":self.online.get(),"created_timestamp":37})
+                json!({"index":"0","is_process_started":self.online.get(),"is_android_started":self.online.get(),"headless_pid":"1537","created_timestamp":37})
             }
             ["setting", _, _, "-aw"] => self.cfg.borrow().clone(),
             ["setting", _, _, kv @ ..] => {
@@ -252,4 +252,22 @@ fn upgrade_restores_display_only() {
     assert_eq!(current[FPS], "60");
     assert_eq!(current[RAM], "3");
     assert_eq!(current[CPU], "4");
+}
+
+#[test]
+fn focus_only_running_game() {
+    let v = vm();
+    assert!(game_pid(&v).is_err());
+    v.online.set(true);
+    assert!(game_pid(&v).is_err());
+    v.start.set(true);
+    assert_eq!(game_pid(&v).unwrap(), 1537);
+    v.installed.set(false);
+    assert!(game_pid(&v).is_err());
+}
+#[test]
+fn optional_ninety() {
+    let p = plan(6, 7580, false, 60, Mode::Balanced.next());
+    assert_eq!((p.fps, p.resolution), (90, None));
+    assert_eq!(Mode::Turbo.next(), Mode::Auto);
 }

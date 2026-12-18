@@ -34,6 +34,7 @@ pub enum Mode {
     Steady,
     Fast,
     Balanced,
+    Turbo,
 }
 impl Mode {
     pub fn next(self) -> Self {
@@ -41,7 +42,8 @@ impl Mode {
             Self::Auto => Self::Steady,
             Self::Steady => Self::Fast,
             Self::Fast => Self::Balanced,
-            Self::Balanced => Self::Auto,
+            Self::Balanced => Self::Turbo,
+            Self::Turbo => Self::Auto,
         }
     }
     pub fn label(self) -> &'static str {
@@ -50,6 +52,7 @@ impl Mode {
             Self::Steady => "Ровный",
             Self::Fast => "720p",
             Self::Balanced => "648p",
+            Self::Turbo => "90 FPS",
         }
     }
 }
@@ -64,9 +67,10 @@ pub fn plan(cores: u32, ram_mb: u64, _battery: bool, hz: u32, mode: Mode) -> Pro
         Mode::Fast | Mode::Balanced => 60,
 
         Mode::Auto => 60,
+        Mode::Turbo => 90,
     };
     let resolution = match mode {
-        Mode::Auto => None,
+        Mode::Auto | Mode::Turbo => None,
         Mode::Steady => Some((960, 540, 180)),
         Mode::Fast => Some((1280, 720, 240)),
         Mode::Balanced => Some((1152, 648, 216)),
@@ -401,6 +405,19 @@ impl Outcome {
 }
 fn app(m: &impl Manager, pkg: &str, cmd: &str) -> Res<Value> {
     m.call(&["control", "-v", "0", "app", cmd, "-pkg", pkg])
+}
+pub fn game_pid(m: &impl Manager) -> Res<u32> {
+    let v = info(m)?;
+    if flag(&v, "is_android_started") != Some(true)
+        || flag(&v, "is_process_started") != Some(true)
+        || field(&app(m, BLACK, "info")?, "state").as_deref() != Some("running")
+    {
+        return Err("Откройте Black Russia в MuMu № 0 и повторите.".into());
+    }
+    field(&v, "headless_pid")
+        .and_then(|v| v.parse().ok())
+        .filter(|p| *p > 0)
+        .ok_or_else(|| "MuMu не сообщил PID виртуальной машины.".into())
 }
 pub fn run(
     m: &impl Manager,
