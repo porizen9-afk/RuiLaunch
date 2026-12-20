@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 struct Vm {
+    package: String,
     instance: Instance,
     apps: RefCell<Value>,
     pid: Option<u32>,
@@ -13,6 +14,7 @@ struct Vm {
 }
 fn vm() -> Vm {
     Vm {
+        package: BLACK.into(),
         instance: Instance::Main,
         apps: RefCell::new(json!({})),
         pid: Some(1537),
@@ -27,6 +29,9 @@ fn vm() -> Vm {
     }
 }
 impl Manager for Vm {
+    fn game(&self) -> String {
+        self.package.clone()
+    }
     fn instance(&self) -> Instance {
         self.instance
     }
@@ -59,7 +64,7 @@ impl Manager for Vm {
                 json!({"state":if *pkg==BLACK&&!self.installed.get(){"not_installed"}else if self.start.get(){"running"}else{"stopped"}})
             }
             ["control", _, _, "app", "launch", "-pkg", pkg] => {
-                assert!(*pkg == BLACK || *pkg == PLAY);
+                assert!(*pkg == self.game() || *pkg == PLAY);
                 self.start.set(true);
                 Value::Null
             }
@@ -420,4 +425,78 @@ fn active_apk_without_pid_can_use_power_only() {
         ),
         None
     );
+}
+
+#[test]
+fn legacy_backup_and_frame_options_round_trip() {
+    let v = vm();
+    let d = folder("pace");
+    let store = Store {
+        file: d.0.join("original.json"),
+        identity: "m".into(),
+    };
+    let original = read(&v).unwrap();
+    store.preserve(&original).unwrap();
+    v.cfg.borrow_mut()[DYNAMIC] = json!(true);
+    v.cfg.borrow_mut()[SYNC] = json!("1");
+    let before = read(&v).unwrap();
+    let run = |battery, mode| optimize(&v, plan(6, 7600, battery, 60, mode), &store).unwrap();
+    run(false, Mode::Turbo);
+    assert_eq!(read(&v).unwrap()[SYNC], "0");
+    assert_eq!(read(&v).unwrap()[DYNAMIC], "false");
+    assert_eq!(snapshot(&store.file, "m").unwrap(), before);
+    run(false, Mode::Auto);
+    assert_eq!(read(&v).unwrap()[SYNC], "1");
+    assert_eq!(read(&v).unwrap()[DYNAMIC], "false");
+    run(true, Mode::Auto);
+    assert_eq!(read(&v).unwrap()[DYNAMIC], "true");
+    restore(&v, &store).unwrap();
+    assert_eq!(read(&v).unwrap(), before);
+}
+
+#[test]
+fn bind_installed_android_game_then_cold_start_and_focus() {
+    let mut m = vm();
+    let d = folder("binding");
+    m.apps.replace(json!({"active":"net.example.apk/.Game"}));
+    let game = bind_candidate(&m).unwrap();
+    assert_eq!(game, "net.example.apk");
+    assert_eq!(binding(&d.0, m.instance), BLACK);
+    save_binding(&d.0, m.instance, &game).unwrap();
+    assert_eq!(binding(&d.0, Instance::Second), BLACK);
+    m.package = binding(&d.0, m.instance);
+    m.apps.replace(json!({}));
+    assert!(run_here(&m, &d, Action::Focus).unwrap().game_ready);
+    assert_eq!(game_session(&m).unwrap(), Some(1537));
+    assert!(m
+        .calls
+        .borrow()
+        .iter()
+        .any(|a| a.ends_with("app launch -pkg net.example.apk")));
+    assert!(!m
+        .calls
+        .borrow()
+        .iter()
+        .any(|a| a.contains(PLAY) || a.contains(BLACK)));
+}
+#[test]
+fn activity_report_rejects_non_game_and_invalid_ids() {
+    assert_eq!(
+        activity_package("mResumedActivity: ActivityRecord{001 u0 net.example.game/.Main t25}"),
+        Some("net.example.game")
+    );
+    let m = vm();
+    for invalid in [
+        PLAY,
+        "com.mumu.launcher",
+        "com.android.settings",
+        "com.game;exit",
+        "com..app",
+        "com.game -v 1",
+        "app",
+    ] {
+        m.apps.replace(json!({"active":invalid}));
+        assert!(bind_candidate(&m).is_err());
+    }
+    assert!(activity_package("previousActivity: x net.example.old/.Main").is_none());
 }

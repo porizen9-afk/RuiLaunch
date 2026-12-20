@@ -19,10 +19,13 @@ const MODE: &str = "resolution_mode";
 const W: &str = "resolution_width.custom";
 const H: &str = "resolution_height.custom";
 const DPI: &str = "resolution_dpi.custom";
-const KEYS: [&str; 8] = [FPS, CPU, RAM, PERF, W, H, DPI, MODE];
+const DYNAMIC: &str = "dynamic_adjust_frame_rate";
+const SYNC: &str = "vertical_sync";
+const KEYS: [&str; 10] = [FPS, CPU, RAM, PERF, W, H, DPI, MODE, DYNAMIC, SYNC];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Profile {
+    pub on_ac: bool,
     pub fps: u32,
     pub cores: u32,
     pub gb: u32,
@@ -57,7 +60,7 @@ impl Mode {
     }
 }
 /// Choose a cadence near the stated floor of 40 frames/sec. This is a cap, not measured FPS.
-pub fn plan(cores: u32, ram_mb: u64, _battery: bool, hz: u32, mode: Mode) -> Profile {
+pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Profile {
     let low = ram_mb < 6100;
     let actual = if (48..=500).contains(&hz) { hz } else { 60 };
     let stable = (actual as f64 / ((actual as f64 / 40.0).round().max(2.0))).round() as u32;
@@ -76,6 +79,7 @@ pub fn plan(cores: u32, ram_mb: u64, _battery: bool, hz: u32, mode: Mode) -> Pro
         Mode::Balanced => Some((1152, 648, 216)),
     };
     Profile {
+        on_ac: !battery,
         fps,
         cores: if cores >= 6 && !low { 4 } else { 2 },
         gb: if low {
@@ -109,6 +113,13 @@ impl Instance {
     }
 }
 pub trait Manager {
+    fn game(&self) -> String {
+        BLACK.to_owned()
+    }
+    fn foreground(&self) -> Option<String> {
+        None
+    }
+
     fn instance(&self) -> Instance;
     fn call(&self, args: &[&str]) -> Res<Value>;
     fn optimize_new_vm(&self, _pid: u32) -> bool {
@@ -185,6 +196,9 @@ pub fn parse(raw: &[u8], instance: Instance) -> Res<Value> {
     Ok(v.clone())
 }
 fn sane(k: &str, s: &str) -> bool {
+    if matches!(k, DYNAMIC | SYNC) {
+        return matches!(s, "true" | "false" | "1" | "0");
+    }
     if k == MODE || k == PERF {
         return !s.is_empty()
             && s.len() < 40
@@ -202,8 +216,8 @@ pub fn frame_limits(v: &Value) -> (Option<u32>, Option<bool>, Option<bool>) {
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|n| (1.0..=1000.0).contains(n))
             .map(|n| n.round() as u32),
-        flag(v, "dynamic_adjust_frame_rate"),
-        flag(v, "vertical_sync"),
+        flag(v, DYNAMIC),
+        flag(v, SYNC),
     )
 }
 fn read(m: &impl Manager) -> Res<Values> {
@@ -223,9 +237,15 @@ fn same(a: &str, b: &str) -> bool {
     a == b || matches!((a.parse::<f64>(),b.parse::<f64>()),(Ok(x),Ok(y)) if (x-y).abs()<0.0001)
 }
 fn matches(v: &Values, desired: &Values) -> bool {
-    desired
-        .iter()
-        .all(|(k, y)| v.get(k).is_some_and(|x| same(x, y)))
+    desired.iter().all(|(k, y)| {
+        v.get(k).is_some_and(|x| {
+            if matches!(k.as_str(), DYNAMIC | SYNC) {
+                matches!(x.as_str(), "1" | "true") == matches!(y.as_str(), "1" | "true")
+            } else {
+                same(x, y)
+            }
+        })
+    })
 }
 fn write_checked(m: &impl Manager, keys: &Values) -> Res<()> {
     if keys.is_empty() {
@@ -290,8 +310,39 @@ impl Store {
             .try_exists()
             .map_err(|_| "Ошибка чтения локального профиля.")?
         {
+            let mut original = snapshot(&self.file, &self.identity)?;
+            // Extend old backups only with previously untouched switches.
+            let count = original.len();
+            for key in [DYNAMIC, SYNC] {
+                if let Some(value) = old.get(key) {
+                    original
+                        .entry(key.to_string())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+            if original.len() == count {
+                return Ok(original);
+            }
+            let temp = self
+                .file
+                .with_extension(format!("{}.tmp", std::process::id()));
+            let tmp = Store {
+                file: temp.clone(),
+                identity: self.identity.clone(),
+            };
+            if temp.exists() {
+                return Err("Временная копия профиля занята.".into());
+            }
+            if tmp.create(&original)? != original {
+                return Err("Не удалось проверить новую резервную копию.".into());
+            }
+            fs::rename(&temp, &self.file)
+                .map_err(|_| "Не удалось обновить копию. Старые значения сохранены.")?;
             return snapshot(&self.file, &self.identity);
         }
+        self.create(old)
+    }
+    fn create(&self, old: &Values) -> Res<Values> {
         let raw = json!({"id":self.identity,"values":old}).to_string();
         let create = || -> std::io::Result<()> {
             if let Some(dir) = self.file.parent() {
@@ -324,9 +375,8 @@ fn update(m: &impl Manager, old: &Values, goal: &Values) -> Res<bool> {
         return Ok(false);
     }
     stopped(m)?;
-    write_checked(m, &prior).map_err(|_| {
-        "MuMu применил часть параметров. Закройте его и нажмите «Вернуть настройки»."
-    })?;
+    write_checked(m, &prior)
+        .map_err(|_| "MuMu применил часть параметров. Закройте его и нажмите «Вернуть профиль».")?;
     Ok(false)
 }
 pub fn restore(m: &impl Manager, b: &Store) -> Res<String> {
@@ -352,7 +402,7 @@ pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
         keys.iter()
             .all(|k| old.contains_key(*k) && saved.contains_key(*k))
     };
-    let groups = [
+    let mut groups = vec![
         (
             vec![
                 (CPU, p.cores.to_string()),
@@ -380,6 +430,30 @@ pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
             ),
         },
     ];
+    for (key, disable, name) in [
+        (DYNAMIC, p.on_ac, "Дин. FPS"),
+        (SYNC, p.on_ac && p.fps > 60, "VSync"),
+    ] {
+        if let Some(value) = saved.get(key).filter(|_| old.contains_key(key)) {
+            let desired = if disable {
+                if matches!(value.as_str(), "0" | "1") {
+                    "0"
+                } else {
+                    "false"
+                }
+            } else {
+                value.as_str()
+            };
+            if !matches(&old, &Values::from([(key.into(), desired.into())])) {
+                let state = if matches!(desired, "0" | "false") {
+                    "выкл."
+                } else {
+                    "вкл."
+                };
+                groups.push((vec![(key, desired.to_owned())], format!("{name} {state}")));
+            }
+        }
+    }
     // MuMu supports repeated -k and -val. Normal launches need one write and
     // one readback, not a series of processes for each individual setting.
     let mut all = goal.clone();
@@ -453,24 +527,86 @@ pub fn vm_pid(v: &Value, instance: Instance) -> Option<u32> {
         .ok()
         .filter(|pid| *pid > 0)
 }
-// A sideloaded game can display a different package from the Play launcher.
-// Only observe a currently foreground app. Never launch an APK based on its label.
-pub fn active_game(list: &Value) -> Option<&str> {
-    let id = list.get("active")?.as_str()?;
-    if id == BLACK {
-        return Some(BLACK);
-    }
-    if id.len() > 128
-        || !id.contains('.')
-        || !id.split('.').all(|part| {
+fn game_file(instance: Instance) -> String {
+    format!("game-{}.txt", instance.id())
+}
+pub fn valid_package(id: &str) -> bool {
+    id.len() <= 128
+        && id.contains('.')
+        && id != PLAY
+        && ![
+            "android.",
+            "com.android.",
+            "com.google.android.",
+            "com.mumu.",
+            "com.netease.mumu.",
+        ]
+        .iter()
+        .any(|k| id.starts_with(k))
+        && id.split('.').all(|part| {
             part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
                 && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         })
-    {
-        return None;
+}
+pub fn activity_package(text: &str) -> Option<&str> {
+    for key in ["topResumedActivity", "mResumedActivity", "mCurrentFocus"] {
+        for line in text.lines().map(str::trim).filter(|l| l.starts_with(key)) {
+            for token in line.split_ascii_whitespace() {
+                if let Some((id, _)) = token.split_once('/') {
+                    return valid_package(id).then_some(id);
+                }
+            }
+        }
     }
-    let name = list.get(id)?.get("app_name")?.as_str()?.trim();
-    name.eq_ignore_ascii_case("BLACK RUSSIA").then_some(id)
+    None
+}
+fn active_id(list: &Value) -> Option<&str> {
+    let active = list.get("active")?;
+    let id = active
+        .as_str()
+        .or_else(|| active.get("package")?.as_str())?
+        .split('/')
+        .next()?;
+    valid_package(id).then_some(id)
+}
+pub fn active_game(list: &Value) -> Option<&str> {
+    let id = active_id(list)?;
+    if id == BLACK {
+        return Some(BLACK);
+    }
+    let metadata = list.get(id)?;
+    let name = metadata
+        .get("app_name")
+        .or_else(|| metadata.get("name"))?
+        .as_str()?
+        .trim();
+    (name.eq_ignore_ascii_case("BLACK RUSSIA") || name.eq_ignore_ascii_case("BLACKRUSSIA"))
+        .then_some(id)
+}
+pub fn bind_candidate(m: &impl Manager) -> Res<String> {
+    let list = m
+        .call(&["control", "-v", m.instance().id(), "app", "info", "-i"])
+        .unwrap_or(Value::Null);
+    active_id(&list)
+        .map(str::to_owned)
+        .or_else(|| m.foreground().filter(|s| valid_package(s)))
+        .ok_or_else(|| {
+            "Откройте саму игру в выбранном MuMu и нажмите «Привязать APK» ещё раз.".into()
+        })
+}
+pub fn save_binding(root: &Path, instance: Instance, id: &str) -> Res<()> {
+    if !valid_package(id) {
+        return Err("Недопустимый пакет Android.".into());
+    }
+    fs::create_dir_all(root)
+        .and_then(|_| fs::write(root.join(game_file(instance)), id))
+        .map_err(|_| "Не удалось сохранить привязку APK.".into())
+}
+pub fn binding(root: &Path, instance: Instance) -> String {
+    fs::read_to_string(root.join(game_file(instance)))
+        .ok()
+        .filter(|id| valid_package(id))
+        .unwrap_or_else(|| BLACK.into())
 }
 fn app_state(m: &impl Manager, pkg: &str) -> Option<String> {
     let state = app(m, pkg, "info").ok().and_then(|v| field(&v, "state"));
@@ -480,7 +616,11 @@ fn app_state(m: &impl Manager, pkg: &str) -> Option<String> {
     let list = m
         .call(&["control", "-v", m.instance().id(), "app", "info", "-i"])
         .unwrap_or(Value::Null);
-    if list["active"] == pkg || (pkg == BLACK && active_game(&list).is_some()) {
+    if list["active"] == pkg
+        || active_id(&list) == Some(pkg)
+        || (pkg == BLACK && active_game(&list).is_some())
+        || (pkg != PLAY && m.foreground().as_deref() == Some(pkg))
+    {
         Some("running".into())
     } else if state.as_deref() == Some("stopped") || list.get(pkg).is_some_and(Value::is_object) {
         Some("stopped".into())
@@ -489,7 +629,7 @@ fn app_state(m: &impl Manager, pkg: &str) -> Option<String> {
     }
 }
 pub fn game_session(m: &impl Manager) -> Res<Option<u32>> {
-    if app_state(m, BLACK).as_deref() != Some("running") {
+    if app_state(m, &m.game()).as_deref() != Some("running") {
         return Err("MuMu не подтвердил запуск Black Russia.".into());
     }
     // Power mode only needs a confirmed running game. Never modify a Windows
@@ -535,10 +675,13 @@ pub fn run(
     } else {
         "Настройки не менялись.".into()
     };
+    let game = m.game();
     let pkg = if action == Action::Market {
         PLAY
+    } else if valid_package(&game) {
+        game.as_str()
     } else {
-        BLACK
+        return Err("Проверьте привязку APK.".into());
     };
     let label = if pkg == PLAY {
         "Google Play"
@@ -591,12 +734,12 @@ pub fn run(
     }
     if state.is_none() {
         return Ok(Outcome::note(format!(
-            "MuMu № {} не подтвердил установку {label}. Проверьте номер эмулятора вверху.",
+            "MuMu № {} не нашёл {label}. Для игры откройте её в MuMu и нажмите «Привязать APK».",
             m.instance().id()
         )));
     }
     // Never relaunch the activity just to change the VM's Windows priority.
-    if pkg == BLACK && state.as_deref() == Some("running") {
+    if pkg != PLAY && state.as_deref() == Some("running") {
         return Ok(Outcome {
             message: "Игра уже запущена. Для смены лимита сначала закройте MuMu.".into(),
             game_ready: true,
@@ -608,7 +751,7 @@ pub fn run(
         if app_state(m, pkg).as_deref() == Some("running") {
             return Ok(Outcome {
                 message: format!("{label} · {summary}"),
-                game_ready: pkg == BLACK,
+                game_ready: pkg != PLAY,
             });
         }
     }

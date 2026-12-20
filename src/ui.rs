@@ -28,18 +28,20 @@ const RED: u32 = 0xff5948;
 const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
-const IDS: [(i32, &str, i32, i32, i32, i32); 9] = [
+const IDS: [(i32, &str, i32, i32, i32, i32); 10] = [
     (108, "Игра + фокус", 26, 411, 338, 54),
     (102, "Google Play", 554, 411, 120, 54),
     (101, "Игра без фокуса", 374, 411, 170, 54),
-    (103, "Выбрать MuMu", 15, 477, 143, 36),
-    (104, "Без изменений", 165, 477, 144, 36),
-    (105, "Вернуть настройки", 502, 477, 180, 36),
-    (106, "Замер ПК и игры", 328, 477, 154, 36),
+    (103, "Путь MuMu", 14, 477, 110, 36),
+    (110, "Привязать APK", 125, 477, 137, 36),
+    (104, "Без изменений", 263, 477, 137, 36),
+    (105, "Вернуть профиль", 532, 477, 157, 36),
+    (106, "Замер и FPS", 401, 477, 130, 36),
     (109, "MuMu № 0", 260, 10, 180, 36),
     (107, "Режим", 26, 265, 170, 76),
 ];
 enum Status {
+    Bind(Res<String>, Instance),
     Focused(platform::Focus, String),
     Progress(String),
     Done(Res<Outcome>),
@@ -496,7 +498,7 @@ impl App {
                 GetDlgItem(window, id),
                 (!busy
                     && (id != 105 || exists)
-                    && (!matches!(id, 101 | 103 | 109) || self.focus.borrow().is_none()))
+                    && (!matches!(id, 101 | 103 | 109 | 110) || self.focus.borrow().is_none()))
                     as i32,
             );
         }
@@ -531,7 +533,7 @@ impl App {
         KillTimer(hwnd, 2);
         KillTimer(hwnd, 4);
         let instance = self.instance.get();
-        if matches!(id, 103 | 109) && self.focus.borrow().is_some() {
+        if matches!(id, 103 | 109 | 110) && self.focus.borrow().is_some() {
             return;
         }
         if id == 109 {
@@ -571,6 +573,23 @@ impl App {
         }
         if id == 108 && self.focus.borrow().is_some() {
             self.stop_focus(hwnd, true);
+            return;
+        }
+        if id == 110 {
+            let Some(path) = self.vm.borrow().clone().or_else(|| platform::select(hwnd)) else {
+                return;
+            };
+            self.vm.replace(Some(path.clone()));
+            let (tx, rx) = channel();
+            self.rx.replace(Some(rx));
+            self.lock(hwnd, true);
+            SetTimer(hwnd, 1, 150, None);
+            self.note(hwnd, "Проверяю открытую вкладку Android…".into(), MINT);
+            std::thread::spawn(move || {
+                let result =
+                    platform::Exe::open(path, instance).and_then(|m| core::bind_candidate(&m));
+                let _ = tx.send(Status::Bind(result, instance));
+            });
             return;
         }
         if id == 106 {
@@ -684,6 +703,30 @@ impl App {
                     KillTimer(hwnd, 1);
                     self.rx.replace(None);
                     match done {
+                        Ok(Status::Bind(Ok(id), instance)) => {
+                            let prompt=format!("В MuMu № {} открыто приложение\n{id}\n\nЭто ваша Black Russia? Сохранить пакет для запуска и замера?",instance.id());
+                            if MessageBoxW(
+                                hwnd,
+                                wide(&prompt).as_ptr(),
+                                wide("Привязать APK").as_ptr(),
+                                MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2,
+                            ) == IDYES
+                            {
+                                match platform::root()
+                                    .and_then(|dir| core::save_binding(&dir, instance, &id))
+                                {
+                                    Ok(()) => self.note(
+                                        hwnd,
+                                        "APK привязан. Теперь нажмите «Игра + фокус».".into(),
+                                        MINT,
+                                    ),
+                                    Err(e) => self.note(hwnd, e, RED),
+                                }
+                            } else {
+                                self.note(hwnd, "Привязка не менялась.".into(), DIM);
+                            }
+                        }
+                        Ok(Status::Bind(Err(e), _)) => self.note(hwnd, e, RED),
                         Ok(Status::Focused(guard, summary)) => {
                             let power = guard.power_status();
                             let priority = if guard.boosted() {

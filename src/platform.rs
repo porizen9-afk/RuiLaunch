@@ -325,6 +325,28 @@ impl Exe {
 }
 
 impl Manager for Exe {
+    fn game(&self) -> String {
+        root()
+            .ok()
+            .map(|dir| crate::core::binding(&dir, self.1))
+            .unwrap_or_else(|| crate::core::BLACK.into())
+    }
+    fn foreground(&self) -> Option<String> {
+        let raw = self
+            .raw(
+                &[
+                    "adb",
+                    "-v",
+                    self.1.id(),
+                    "-c",
+                    "shell dumpsys activity activities",
+                ],
+                3,
+            )
+            .ok()?;
+        crate::core::activity_package(&crate::frames::text(&raw, self.1.id())).map(str::to_owned)
+    }
+
     fn instance(&self) -> Instance {
         self.1
     }
@@ -368,18 +390,43 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
         .raw(&["control", "-v", instance.id(), "app", "info", "-i"], 3)
         .ok()
         .and_then(|v| parse(&v, instance).ok());
-    let package = apps
-        .as_ref()
-        .and_then(crate::core::active_game)
-        .unwrap_or(crate::core::BLACK);
+    let bound = exe.game();
+    let package = if bound == crate::core::BLACK {
+        apps.as_ref()
+            .and_then(crate::core::active_game)
+            .unwrap_or(&bound)
+    } else {
+        &bound
+    };
+    let mut foreground = apps.as_ref().is_some_and(|v| v["active"] == package);
     let mut surface = None;
     for attempt in 0..2 {
         if attempt > 0 {
             thread::sleep(Duration::from_secs(2));
         }
-        let Some(list) =
-            adb("shell dumpsys SurfaceFlinger --list").filter(|s| !s.trim().is_empty())
-        else {
+        let split = || {
+            exe.raw(
+                &[
+                    "adb",
+                    "-v",
+                    instance.id(),
+                    "-c",
+                    "shell",
+                    "dumpsys",
+                    "SurfaceFlinger",
+                    "--list",
+                ],
+                3,
+            )
+            .ok()
+            .map(|b| crate::frames::text(&b, instance.id()))
+        };
+        let Some(list) = (if attempt == 0 {
+            adb("shell dumpsys SurfaceFlinger --list")
+        } else {
+            split()
+        })
+        .filter(|s| !s.trim().is_empty()) else {
             frames.reason = "Нет ответа ADB";
             continue;
         };
@@ -406,7 +453,15 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
             break;
         }
     }
-    let Some(name) = surface else { return frames };
+    let Some(name) = surface else {
+        if !foreground {
+            foreground = exe.foreground().as_deref() == Some(package);
+        }
+        if foreground {
+            frames.reason = "Открыта · FPS недоступен";
+        }
+        return frames;
+    };
     frames.reason = "Мало данных о кадрах";
     let command = format!("shell dumpsys SurfaceFlinger --latency '{name}'");
     let start = Instant::now();

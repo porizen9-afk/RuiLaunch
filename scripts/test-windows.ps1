@@ -24,7 +24,7 @@ try {
   } while ($p.MainWindowHandle -eq 0 -and (Get-Date) -lt $until)
   $hwnd = $p.MainWindowHandle
   if (!$hwnd -or $p.MainWindowTitle -notmatch 'RuiLaunch' -or !$p.Responding) { throw 'No responsive launcher' }
-  101..109 | ForEach-Object {
+  101..110 | ForEach-Object {
     if ([WindowCheck]::GetDlgItem($hwnd,$_) -eq [IntPtr]::Zero) { throw "Missing control $_" }
   }
   $title=$p.MainWindowTitle
@@ -48,7 +48,7 @@ try {
   if (!$p.Responding) { throw 'Window froze' }
   $logical = @($rows | Where-Object { $_.max_logical_cpu_percent -match '^([0-9]{1,2}|100)$' -and $_.logical_cpu_id -match '^[0-9]+$' })
   if ($logical.Count -lt 1) {throw 'No logical CPU data'}
-  $summary = [ordered]@{title=$title;windows=$true;controls=9;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
+  $summary = [ordered]@{title=$title;windows=$true;controls=10;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
   $summary | ConvertTo-Json | Tee-Object -FilePath (Join-Path $report.FullName 'result.json')
 } finally {
   if (!$p.HasExited) {
