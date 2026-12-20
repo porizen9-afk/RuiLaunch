@@ -1,5 +1,6 @@
 //! Optional Android presentation timing for the game surface in the selected MuMu instance.
 //! All queries are read-only. No reset of SurfaceFlinger statistics.
+#[cfg(test)]
 use crate::core::BLACK;
 use serde_json::Value;
 
@@ -61,7 +62,7 @@ pub fn text(bytes: &[u8], index: &str) -> String {
 
 // Do not feed arbitrary display labels into a shell. Only accept simple,
 // fully qualified Android SurfaceView names for the game's own package.
-pub fn layer(lines: &str) -> Option<&str> {
+pub fn layer<'a>(lines: &'a str, package: &str) -> Option<&'a str> {
     lines
         .lines()
         .map(str::trim)
@@ -78,7 +79,7 @@ pub fn layer(lines: &str) -> Option<&str> {
             };
             let Some(rest) = rest
                 .trim_start_matches([' ', '[', '-', ':'])
-                .strip_prefix(BLACK)
+                .strip_prefix(package)
             else {
                 return false;
             };
@@ -162,6 +163,15 @@ impl Frames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn layer(lines: &str) -> Option<&str> {
+        super::layer(lines, BLACK)
+    }
+    #[test]
+    fn foreground_apk_layer() {
+        let id = "SurfaceView[com.example.client/.Game](BLAST)#381";
+        assert_eq!(super::layer(id, "com.example.client"), Some(id));
+        assert_eq!(super::layer(id, "com.example"), None);
+    }
     fn text(bytes: &[u8]) -> String {
         super::text(bytes, "0")
     }

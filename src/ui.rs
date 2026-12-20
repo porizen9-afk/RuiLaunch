@@ -29,9 +29,9 @@ const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
 const IDS: [(i32, &str, i32, i32, i32, i32); 9] = [
-    (101, "Оптимизировать и играть", 26, 411, 338, 54),
+    (108, "Игра + фокус", 26, 411, 338, 54),
     (102, "Google Play", 554, 411, 120, 54),
-    (108, "Игра + фокус", 374, 411, 170, 54),
+    (101, "Игра без фокуса", 374, 411, 170, 54),
     (103, "Выбрать MuMu", 15, 477, 143, 36),
     (104, "Без изменений", 165, 477, 144, 36),
     (105, "Вернуть настройки", 502, 477, 180, 36),
@@ -314,7 +314,22 @@ impl Canvas {
         );
         self.banner(a.instance.get());
         let p = sys.profile;
-        self.text("АВТОПРОФИЛЬ", 27, 229, 151, 28, 13, 700, WHITE);
+        let enabled = a.focus.borrow().is_some();
+        let tagline = if enabled {
+            "ФОКУС ВКЛЮЧЁН"
+        } else {
+            "ФОКУС ВЫКЛ."
+        };
+        self.text(
+            tagline,
+            27,
+            229,
+            156,
+            28,
+            13,
+            700,
+            if enabled { MINT } else { 0xffb55e },
+        );
         let refresh = if sys.hz > 1 {
             format!("   /   {} Гц", sys.hz)
         } else {
@@ -385,15 +400,19 @@ impl Canvas {
         } else {
             label
         };
-        let primary = id == 101;
+        let primary = id == 108;
         let disabled = d.itemState & ODS_DISABLED != 0;
         let down = d.itemState & ODS_SELECTED != 0;
         self.fill(0, 0, w + 2, h + 2, BG);
         if id == 107 {
             self.panel(0, 0, w, h, 10, if down { 0x464351 } else { 0x292529 });
             let color = if disabled { DIM } else { 0xff8974 };
-            let kind = a.mode.get().label();
-            self.text(&format!("Режим · {kind}"), 15, 8, 145, 22, 14, 600, color);
+            let kind = if a.mode.get() == Mode::Turbo {
+                "Турбо"
+            } else {
+                a.mode.get().label()
+            };
+            self.text(&format!("Цель · {kind}"), 15, 8, 145, 22, 14, 600, color);
             self.text(
                 &format!("{} FPS", a.system.borrow().profile.fps),
                 15,
@@ -410,7 +429,7 @@ impl Canvas {
             }
             return;
         }
-        if primary || id == 102 || id == 108 || id == 109 || down {
+        if primary || id == 102 || id == 101 || id == 109 || down {
             self.panel(
                 0,
                 0,
@@ -433,8 +452,8 @@ impl Canvas {
             0x818a99
         } else if primary {
             0x141418
-        } else if id == 108 {
-            MINT
+        } else if id == 101 {
+            WHITE
         } else if id == 102 {
             WHITE
         } else {
@@ -477,7 +496,7 @@ impl App {
                 GetDlgItem(window, id),
                 (!busy
                     && (id != 105 || exists)
-                    && (!matches!(id, 103 | 109) || self.focus.borrow().is_none()))
+                    && (!matches!(id, 101 | 103 | 109) || self.focus.borrow().is_none()))
                     as i32,
             );
         }
@@ -544,7 +563,7 @@ impl App {
                 Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
                 Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Далее 648p.",
                 Mode::Balanced=>"648p · 1152 × 648, на 19% меньше пикселей, чем в 720p. Далее 90 FPS.",
-                Mode::Turbo=>"Пробный лимит 90 FPS с исходным разрешением. Возможен дополнительный нагрев.",
+                Mode::Turbo=>"Цель 90 FPS. Закройте MuMu и нажмите «Игра + фокус», чтобы применить лимит.",
             };
             self.note(hwnd, text.into(), MINT);
             InvalidateRect(GetDlgItem(hwnd, 107), null(), 0);
@@ -556,12 +575,14 @@ impl App {
         }
         if id == 106 {
             let selected = self.vm.borrow().clone();
+            let focus = self.focus.borrow().is_some();
+            let target = self.system.borrow().profile.fps;
             let (tx, rx) = channel();
             self.rx.replace(Some(rx));
             self.lock(hwnd, true);
             SetTimer(hwnd, 1, 150, None);
             std::thread::spawn(move || {
-                let result = platform::probe(selected, instance, |s| {
+                let result = platform::probe(selected, instance, focus, target, |s| {
                     let _ = tx.send(Status::Progress(s.into()));
                 });
                 let _ = tx.send(Status::Done(result.map(|message| Outcome {
@@ -665,16 +686,17 @@ impl App {
                     match done {
                         Ok(Status::Focused(guard, summary)) => {
                             let power = guard.power_status();
+                            let priority = if guard.boosted() {
+                                "приоритет ↑"
+                            } else {
+                                "приоритет без изменений"
+                            };
                             self.focus.replace(Some(guard));
                             let btn = GetDlgItem(hwnd, 108);
                             SetWindowTextW(btn, wide("Снять фокус").as_ptr());
                             InvalidateRect(btn, null(), 0);
                             offer_close(hwnd);
-                            self.note(
-                                hwnd,
-                                format!("Фокус · {power} · сверну окно через 6 с\n{summary}"),
-                                MINT,
-                            );
+                            self.note(hwnd, format!("{power} · {priority}\n{summary}"), MINT);
                             SetTimer(hwnd, 3, 2000, None);
                             SetTimer(hwnd, 4, 6000, None);
                         }
@@ -690,7 +712,14 @@ impl App {
                         _ => self.note(hwnd, "Не удалось получить ответ от MuMu.".into(), RED),
                     }
                     self.lock(hwnd, false);
-                    SetFocus(GetDlgItem(hwnd, 101));
+                    SetFocus(GetDlgItem(
+                        hwnd,
+                        if self.focus.borrow().is_some() {
+                            106
+                        } else {
+                            108
+                        },
+                    ));
                     return;
                 }
             }
@@ -884,7 +913,7 @@ pub fn show() {
         }
         STATE.with(|cell| cell.get().unwrap().lock(window, false));
         ShowWindow(window, SW_SHOW);
-        SetFocus(GetDlgItem(window, 101));
+        SetFocus(GetDlgItem(window, 108));
         if let Ok(dir) = platform::root() {
             crate::power::recover(crate::power::win::Windows, dir.join("power-ac.txt"), || {
                 MessageBoxW(window,wide("После прошлого сеанса осталась максимальная производительность. Вернуть прежний режим питания от сети?").as_ptr(),wide("RuiLaunch").as_ptr(),MB_YESNO|MB_ICONQUESTION)==IDYES

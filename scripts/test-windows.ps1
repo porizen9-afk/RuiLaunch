@@ -32,6 +32,7 @@ try {
   $again=Start-Process -FilePath $exe -PassThru
   if (!$again.WaitForExit(8000)) { $again.Kill(); throw 'Duplicate window' }
   if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]109,[IntPtr]::Zero)) { throw "Cannot choose instance" }
+  1..4 | ForEach-Object { if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]107,[IntPtr]::Zero)) { throw "Cannot choose profile" } }
   if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]106,[IntPtr]::Zero)) { throw 'Diagnostics dispatch failed' }
   $limit = (Get-Date).AddSeconds(65)
   do { Start-Sleep -Milliseconds 700; $p.Refresh() } while (!(Test-Path $diag) -and (Get-Date) -lt $limit -and !$p.HasExited)
@@ -39,7 +40,8 @@ try {
   $rows=@(Import-Csv $diag)
   if ($rows.Count -ne 30 -or $rows[-1].second -ne '30' -or [int]$rows[-1].available_mb -lt 1) {throw 'Invalid monitor readings'}
   if ($rows[0].mumu_instance -ne '1' -or 'windows_ac_best' -notin $rows[0].PSObject.Properties.Name) { throw 'Incorrect instance or missing AC diagnostics' }
-  foreach ($column in 'mumu_fps_cap','mumu_dynamic_fps','mumu_cpu_percent','mumu_working_set_mb','mumu_busiest_gpu_engine_percent','mumu_above_normal') {
+  if ($rows[0].target_fps -ne '90' -or $rows[0].focus_at_start -ne '0' -or $rows[0].mumu_vm_status -ne 'no_manager') {throw 'Expected inactive Focus and selected 90 FPS without process readings'}
+  foreach ($column in 'mumu_vsync','mumu_fps_cap','mumu_dynamic_fps','mumu_cpu_percent','mumu_working_set_mb','mumu_busiest_gpu_engine_percent','mumu_above_normal') {
     if ($column -notin $rows[0].PSObject.Properties.Name) { throw "Missing $column" }
     if (@($rows | Where-Object { ![string]::IsNullOrEmpty($_.$column) }).Count) { throw "Spurious $column without MuMu" }
   }

@@ -364,6 +364,14 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
             .ok()
             .map(|b| crate::frames::text(&b, instance.id()))
     };
+    let apps = exe
+        .raw(&["control", "-v", instance.id(), "app", "info", "-i"], 3)
+        .ok()
+        .and_then(|v| parse(&v, instance).ok());
+    let package = apps
+        .as_ref()
+        .and_then(crate::core::active_game)
+        .unwrap_or(crate::core::BLACK);
     let mut surface = None;
     for attempt in 0..2 {
         if attempt > 0 {
@@ -388,12 +396,12 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
         .any(|e| lower.contains(e))
         {
             "Android не дал доступ"
-        } else if lower.contains(crate::core::BLACK) {
+        } else if list.contains(package) {
             "Нет игровой поверхности"
         } else {
             "Слой игры не найден"
         };
-        if let Some(name) = crate::frames::layer(&list) {
+        if let Some(name) = crate::frames::layer(&list, package) {
             surface = Some(name.to_owned());
             break;
         }
@@ -416,6 +424,8 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
 pub fn probe(
     selected: Option<PathBuf>,
     instance: Instance,
+    focus: bool,
+    target: u32,
     progress: impl Fn(&str),
 ) -> Res<String> {
     use windows_sys::Win32::System::{
@@ -431,18 +441,37 @@ pub fn probe(
             (GetSystemTimes(&mut i, &mut k, &mut u) != 0).then(|| (val(i), val(k) + val(u)))
         }
     }
-    let mut vm = selected
+    let detected = selected
         .as_deref()
-        .and_then(|path| metrics::Vm::detect(path, instance));
-    let (cap, dynamic) = selected
+        .ok_or("no_manager")
+        .and_then(|p| metrics::Vm::detect(p, instance));
+    let (mut vm, vm_status) = match detected {
+        Ok(v) => (Some(v), "ok"),
+        Err(code) => (None, code),
+    };
+    // Manager settings remain readable even when the headless process
+    // can't be opened or verified. Never relax process validation.
+    let limits = selected
         .as_ref()
-        .filter(|_| vm.is_some())
+        .filter(|p| named(p) && is_netease(p))
         .and_then(|path| {
             let exe = Exe(path.clone(), instance);
-            let raw = exe.raw(&["setting", "-v", instance.id(), "-aw"], 3).ok()?;
-            Some(crate::core::frame_limits(&parse(&raw, instance).ok()?))
-        })
-        .unwrap_or_default();
+            for opt in ["-aw", "-a"] {
+                let Ok(raw) = exe.raw(&["setting", "-v", instance.id(), opt], 3) else {
+                    continue;
+                };
+                let Ok(v) = parse(&raw, instance) else {
+                    continue;
+                };
+                let result = crate::core::frame_limits(&v);
+                if result.0.is_some() {
+                    return Some(result);
+                }
+            }
+            None
+        });
+    let (cap, dynamic, sync) = limits.unwrap_or_default();
+    let observed_cap = cap;
     let bit = |v: Option<bool>| v.map(|b| u8::from(b).to_string()).unwrap_or_default();
     let instance_id = instance.id();
     let cap = cap.map(|c| c.to_string()).unwrap_or_default();
@@ -486,7 +515,7 @@ pub fn probe(
         machine.sample(prev.map(|t| t.1), false);
     }
     let mut rows = vec![
-        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal,mumu_instance,mumu_fps_cap,mumu_dynamic_fps,ac_power,windows_ac_best".to_string(),
+        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal,mumu_instance,mumu_fps_cap,mumu_dynamic_fps,ac_power,windows_ac_best,mumu_vsync,mumu_vm_status,focus_at_start,target_fps".to_string(),
     ];
     for n in 1..=30 {
         progress(&format!(
@@ -564,7 +593,7 @@ pub fn probe(
             .unwrap_or_default();
         let (ac, best) = crate::power::win::status();
         rows.push(format!(
-            "{n},{},{},{},{working},{},{},{},{},{},{},{instance_id},{cap},{dynamic},{},{}",
+            "{n},{},{},{},{working},{},{},{},{},{},{},{instance_id},{cap},{dynamic},{},{},{},{vm_status},{},{target}",
             cpu.map(|v| v.to_string()).unwrap_or_default(),
             free.map(|v| v.to_string()).unwrap_or_default(),
             busy.map(|v| v.to_string()).unwrap_or_default(),
@@ -575,7 +604,7 @@ pub fn probe(
             sample.gpu.map(|v| format!("{v:.1}")).unwrap_or_default(),
             bit(sample.boosted),
             bit(ac),
-            bit(best)
+            bit(best), bit(sync),u8::from(focus)
         ));
     }
     if q != 0 {
@@ -607,8 +636,16 @@ pub fn probe(
         .summary()
         .map(|(fps, p95, _)| format!("Игра в Android · {fps:.1} FPS · P95 {p95:.1} мс"))
         .unwrap_or_else(|| format!("Игра · {}", frames.reason));
+    let cap_text = match observed_cap {
+        Some(value) if value != target => {
+            format!("MuMu {value} / цель {target} · перезапустите MuMu")
+        }
+        Some(value) if sync == Some(true) => format!("Лимит {value} · VSync вкл."),
+        Some(value) => format!("Лимит MuMu {value}"),
+        None => "Лимит MuMu неизвестен".into(),
+    };
     Ok(format!(
-        "{rendered}   ·   ЦП {cpu}\n{logical}  ·  Диск до {d}  ·  Свободно от {ram}  ·  load.csv"
+        "{rendered}  ·  {cap_text}\nЦП {cpu}  ·  {logical}  ·  Диск {d}  ·  Доступно от {ram}"
     ))
 }
 
@@ -635,7 +672,7 @@ fn unthrottle_vm(pid: u32, manager: &Path) -> bool {
             return false;
         }
         let result = (|| -> Option<bool> {
-            check_vm(h, manager)?;
+            check_vm(h, manager).ok()?;
             let mut s = PROCESS_POWER_THROTTLING_STATE {
                 Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 ControlMask: 0,
@@ -683,39 +720,74 @@ fn is_netease(p: &Path) -> bool {
     publisher.contains("netease") || publisher.contains("网易") || publisher.contains("net ease")
 }
 
-unsafe fn check_vm(h: HANDLE, manager: &Path) -> Option<()> {
+unsafe fn check_vm(h: HANDLE, manager: &Path) -> Result<(), &'static str> {
     use windows_sys::Win32::System::Threading::*;
     let mut buf = [0u16; 4096];
     let mut len = buf.len() as u32;
     if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
-        return None;
+        return Err("image_unavailable");
     }
     let vm = PathBuf::from(data_string(&buf));
-    let exe = vm.file_name()?.to_str()?.to_lowercase();
+    let exe = vm
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if !matches!(
         exe.as_str(),
         "mumuvmmheadless.exe" | "mumuheadless.exe" | "nemuheadless.exe"
     ) {
-        return None;
+        return Err("vm_name");
     }
+    let root = install_root(manager)
+        .ok_or("vm_path")?
+        .canonicalize()
+        .map_err(|_| "vm_path")?;
+    if root.parent().is_none() || !vm.canonicalize().is_ok_and(|f| f.starts_with(&root)) {
+        return Err("vm_path");
+    }
+    if !is_netease(&vm) {
+        return Err("vm_signature");
+    }
+    Ok(())
+}
+fn install_root(manager: &Path) -> Option<&Path> {
     let dir = manager.parent()?;
-    let base = if matches!(
-        dir.file_name()?.to_str()?.to_lowercase().as_str(),
-        "shell" | "nx_main"
-    ) {
+    let name = |p: &Path| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let dir = if matches!(name(dir).as_str(), "bin" | "sdk" | "nx_main")
+        && name(dir.parent()?) == "shell"
+    {
         dir.parent()?
     } else {
         dir
     };
-    if !vm
-        .canonicalize()
-        .ok()?
-        .starts_with(base.canonicalize().ok()?)
-    {
-        return None;
+    if matches!(name(dir).as_str(), "shell" | "nx_main") {
+        dir.parent()
+    } else {
+        Some(dir)
     }
-
-    is_netease(&vm).then_some(())
+}
+#[cfg(test)]
+#[test]
+fn manager_subfolders_do_not_require_vm_inside_shell() {
+    for folder in [
+        "shell",
+        "nx_main",
+        "shell/bin",
+        "shell/sdk",
+        "shell/nx_main",
+    ] {
+        let base = Path::new("vendor/MuMuPlayer");
+        assert_eq!(
+            install_root(&base.join(folder).join("MuMuManager.exe")),
+            Some(base)
+        );
+    }
 }
 use windows_sys::Win32::System::Threading::{
     GetPriorityClass, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
@@ -750,14 +822,17 @@ impl Drop for Priority {
 pub struct Focus {
     power: Option<crate::power::Boost<crate::power::win::Windows>>,
     instance: Instance,
-    priority: Priority,
+    priority: Option<Priority>,
     path: PathBuf,
-    pid: u32,
+    pid: Option<u32>,
     checked: Instant,
     check: Option<std::sync::mpsc::Receiver<bool>>,
     missed: bool,
 }
 impl Focus {
+    pub fn boosted(&self) -> bool {
+        self.priority.is_some()
+    }
     pub fn power_status(&self) -> &'static str {
         self.power
             .as_ref()
@@ -766,7 +841,7 @@ impl Focus {
     }
     pub fn restore(&mut self) -> bool {
         let power_ok = self.power.as_mut().is_none_or(|b| b.restore());
-        self.priority.restore() && power_ok
+        self.priority.as_ref().is_none_or(Priority::restore) && power_ok
     }
 
     // A cheap local handle check detects VM shutdown. Check for an Android
@@ -776,7 +851,7 @@ impl Focus {
         if let Some(b) = &mut self.power {
             b.poll();
         }
-        if !self.priority.active() {
+        if self.priority.as_ref().is_some_and(|p| !p.active()) {
             return false;
         }
         if let Some(rx) = &self.check {
@@ -802,16 +877,16 @@ impl Focus {
             thread::spawn(move || {
                 let ok = named(&path)
                     && is_netease(&path)
-                    && crate::core::game_pid(&Exe(path, instance)).ok() == Some(pid);
+                    && crate::core::game_session(&Exe(path, instance))
+                        .is_ok_and(|now| pid.is_none() || now == pid);
                 let _ = tx.send(ok);
             });
         }
         true
     }
 }
-pub fn focus(m: Exe) -> Res<Focus> {
+fn try_priority(m: &Exe, pid: u32) -> Option<Priority> {
     use windows_sys::Win32::System::Threading::*;
-    let pid = crate::core::game_pid(&m)?;
     unsafe {
         let h = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
@@ -819,36 +894,36 @@ pub fn focus(m: Exe) -> Res<Focus> {
             pid,
         );
         if h.is_null() {
-            return Err("Windows не разрешила доступ к процессу MuMu.".into());
+            return None;
         }
-        if check_vm(h, &m.0).is_none()
+        if check_vm(h, &m.0).is_err()
             || GetPriorityClass(h) != NORMAL_PRIORITY_CLASS
-            || crate::core::game_pid(&m).ok() != Some(pid)
+            || crate::core::game_session(m).ok() != Some(Some(pid))
             || SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS) == 0
         {
             CloseHandle(h);
-            return Err(
-                "Не удалось подтвердить процесс MuMu с обычным приоритетом или изменить приоритет."
-                    .into(),
-            );
+            return None;
         }
-        let priority = Priority(h as isize);
-        if !priority.active() {
-            return Err("MuMu не подтвердил приоритет.".into());
-        }
-        Ok(Focus {
-            power: root().ok().map(|dir| {
-                crate::power::Boost::start(crate::power::win::Windows, dir.join("power-ac.txt"))
-            }),
-            instance: m.1,
-            priority,
-            path: m.0,
-            pid,
-            checked: Instant::now(),
-            check: None,
-            missed: false,
-        })
+        let guard = Priority(h as isize);
+        guard.active().then_some(guard)
     }
+}
+pub fn focus(m: Exe) -> Res<Focus> {
+    let pid = crate::core::game_session(&m)?;
+    let priority = pid.and_then(|pid| try_priority(&m, pid));
+    let power = root().ok().map(|dir| {
+        crate::power::Boost::start(crate::power::win::Windows, dir.join("power-ac.txt"))
+    });
+    Ok(Focus {
+        power,
+        priority,
+        instance: m.1,
+        path: m.0,
+        pid,
+        checked: Instant::now(),
+        check: None,
+        missed: false,
+    })
 }
 
 #[cfg(test)]
@@ -873,9 +948,9 @@ fn focus_restores_child_priority() {
         let mut focus = Focus {
             power: None,
             instance: Instance::Main,
-            priority: guard,
+            priority: Some(guard),
             path: PathBuf::new(),
-            pid: child.id(),
+            pid: Some(child.id()),
             checked: Instant::now(),
             check: None,
             missed: false,

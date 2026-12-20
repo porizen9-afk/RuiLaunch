@@ -196,13 +196,14 @@ fn sane(k: &str, s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && s.parse::<f64>().is_ok_and(|n| (0.0..=32768.).contains(&n))
 }
-pub fn frame_limits(v: &Value) -> (Option<u32>, Option<bool>) {
+pub fn frame_limits(v: &Value) -> (Option<u32>, Option<bool>, Option<bool>) {
     (
         field(v, FPS)
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|n| (1.0..=1000.0).contains(n))
             .map(|n| n.round() as u32),
         flag(v, "dynamic_adjust_frame_rate"),
+        flag(v, "vertical_sync"),
     )
 }
 fn read(m: &impl Manager) -> Res<Values> {
@@ -452,32 +453,53 @@ pub fn vm_pid(v: &Value, instance: Instance) -> Option<u32> {
         .ok()
         .filter(|pid| *pid > 0)
 }
-// During boot MuMu can report not_installed before Android finishes indexing.
+// A sideloaded game can display a different package from the Play launcher.
+// Only observe a currently foreground app. Never launch an APK based on its label.
+pub fn active_game(list: &Value) -> Option<&str> {
+    let id = list.get("active")?.as_str()?;
+    if id == BLACK {
+        return Some(BLACK);
+    }
+    if id.len() > 128
+        || !id.contains('.')
+        || !id.split('.').all(|part| {
+            part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+    {
+        return None;
+    }
+    let name = list.get(id)?.get("app_name")?.as_str()?.trim();
+    name.eq_ignore_ascii_case("BLACK RUSSIA").then_some(id)
+}
 fn app_state(m: &impl Manager, pkg: &str) -> Option<String> {
     let state = app(m, pkg, "info").ok().and_then(|v| field(&v, "state"));
-    if matches!(state.as_deref(), Some("running" | "stopped")) {
+    if state.as_deref() == Some("running") {
         return state;
     }
     let list = m
         .call(&["control", "-v", m.instance().id(), "app", "info", "-i"])
-        .ok()?;
-    if list["active"] == pkg {
+        .unwrap_or(Value::Null);
+    if list["active"] == pkg || (pkg == BLACK && active_game(&list).is_some()) {
         Some("running".into())
-    } else if list.get(pkg).is_some_and(Value::is_object) {
+    } else if state.as_deref() == Some("stopped") || list.get(pkg).is_some_and(Value::is_object) {
         Some("stopped".into())
     } else {
         None
     }
 }
-pub fn game_pid(m: &impl Manager) -> Res<u32> {
-    let v = info(m)?;
-    if flag(&v, "is_android_started") != Some(true)
-        || flag(&v, "is_process_started") != Some(true)
-        || app_state(m, BLACK).as_deref() != Some("running")
-    {
-        return Err("Откройте Black Russia в выбранном MuMu и повторите.".into());
+pub fn game_session(m: &impl Manager) -> Res<Option<u32>> {
+    if app_state(m, BLACK).as_deref() != Some("running") {
+        return Err("MuMu не подтвердил запуск Black Russia.".into());
     }
-    vm_pid(&v, m.instance()).ok_or_else(|| "MuMu не сообщил PID виртуальной машины.".into())
+    // Power mode only needs a confirmed running game. Never modify a Windows
+    // process without its separate PID, identity, path and signature checks.
+    let Ok(v) = info(m) else { return Ok(None) };
+    if flag(&v, "is_process_started") != Some(true) || flag(&v, "is_android_started") == Some(false)
+    {
+        return Err("Android ещё не запущен.".into());
+    }
+    Ok(vm_pid(&v, m.instance()))
 }
 pub fn run(
     m: &impl Manager,
@@ -574,9 +596,9 @@ pub fn run(
         )));
     }
     // Never relaunch the activity just to change the VM's Windows priority.
-    if action == Action::Focus && state.as_deref() == Some("running") {
+    if pkg == BLACK && state.as_deref() == Some("running") {
         return Ok(Outcome {
-            message: "Black Russia уже запущена.".into(),
+            message: "Игра уже запущена. Для смены лимита сначала закройте MuMu.".into(),
             game_ready: true,
         });
     }

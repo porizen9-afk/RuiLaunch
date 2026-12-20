@@ -28,20 +28,20 @@ pub(super) struct Sample {
 }
 
 impl Vm {
-    pub(super) fn detect(manager: &Path, instance: super::Instance) -> Option<Self> {
+    pub(super) fn detect(manager: &Path, instance: super::Instance) -> Result<Self, &'static str> {
         if !named(manager) || !is_netease(manager) {
-            return None;
+            return Err("manager_unverified");
         }
         let data = Exe(manager.to_owned(), instance)
             .raw(&["info", "-v", instance.id()], 3)
-            .ok()?;
-        let info = parse(&data, instance).ok()?;
-        let pid = crate::core::vm_pid(&info, instance)?;
-        let vm = Self::open(pid)?;
+            .map_err(|_| "info_failed")?;
+        let info = parse(&data, instance).map_err(|_| "info_format")?;
+        let pid = crate::core::vm_pid(&info, instance).ok_or("no_vm_pid")?;
+        let vm = Self::open(pid).ok_or("process_unavailable")?;
         unsafe {
             check_vm(vm.handle.as_raw_handle(), manager)?;
         }
-        Some(vm)
+        Ok(vm)
     }
 
     fn open(pid: u32) -> Option<Self> {

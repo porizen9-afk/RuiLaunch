@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 struct Vm {
     instance: Instance,
     apps: RefCell<Value>,
+    pid: Option<u32>,
     cfg: RefCell<Value>,
     online: Cell<bool>,
     bad_mode: Cell<bool>,
@@ -14,6 +15,7 @@ fn vm() -> Vm {
     Vm {
         instance: Instance::Main,
         apps: RefCell::new(json!({})),
+        pid: Some(1537),
         cfg: RefCell::new(
             json!({"max_frame_rate":"100","resolution_mode":"tablet.1","resolution_width.custom":"1920.00000","resolution_height.custom":"1080.0","resolution_dpi.custom":280,"performance_cpu.custom":"4","performance_mem.custom":"6.0000","performance_mode":"middle","phone_number":"not for the backup"}),
         ),
@@ -33,7 +35,7 @@ impl Manager for Vm {
         self.calls.borrow_mut().push(args.join(" "));
         Ok(match args {
             ["info", ..] => {
-                json!({"index":self.instance.id(),"is_process_started":self.online.get(),"is_android_started":self.online.get(),"headless_pid":"1537","created_timestamp":37})
+                json!({"index":self.instance.id(),"is_process_started":self.online.get(),"is_android_started":self.online.get(),"headless_pid":self.pid,"created_timestamp":37})
             }
             ["setting", _, _, "-aw"] => self.cfg.borrow().clone(),
             ["setting", _, _, kv @ ..] => {
@@ -275,13 +277,13 @@ fn upgrade_restores_display_only() {
 #[test]
 fn focus_only_running_game() {
     let v = vm();
-    assert!(game_pid(&v).is_err());
+    assert!(game_session(&v).is_err());
     v.online.set(true);
-    assert!(game_pid(&v).is_err());
+    assert!(game_session(&v).is_err());
     v.start.set(true);
-    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert_eq!(game_session(&v).unwrap(), Some(1537));
     v.installed.set(false);
-    assert!(game_pid(&v).is_err());
+    assert!(game_session(&v).is_err());
 }
 #[test]
 fn optional_ninety() {
@@ -297,7 +299,7 @@ fn focus_reuses_running_game_without_changes() {
     v.start.set(true);
     let d = folder("focus_active");
     assert!(run_here(&v, &d, Action::Focus).unwrap().game_ready);
-    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert_eq!(game_session(&v).unwrap(), Some(1537));
     assert!(v.calls.borrow().iter().all(|c| c.contains("info")));
     assert!(!d.0.join("original.json").exists());
 }
@@ -319,7 +321,7 @@ fn focus_from_cold_start_uses_selected_cap_once() {
         1
     );
     assert!(d.0.join("original.json").is_file());
-    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert_eq!(game_session(&v).unwrap(), Some(1537));
 }
 #[test]
 fn focus_does_not_boost_store() {
@@ -328,7 +330,7 @@ fn focus_does_not_boost_store() {
     v.installed.set(false);
     let d = folder("focus_store");
     assert!(!run_here(&v, &d, Action::Focus).unwrap().game_ready);
-    assert!(game_pid(&v).is_err());
+    assert!(game_session(&v).is_err());
 }
 
 #[test]
@@ -355,7 +357,7 @@ fn second_instance_separate_settings_and_launch() {
     v.instance = Instance::Second;
     let d = folder("vm1");
     assert!(run_here(&v, &d, Action::Focus).unwrap().game_ready);
-    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert_eq!(game_session(&v).unwrap(), Some(1537));
     assert!(d.0.join("original-1.json").exists());
     assert!(!d.0.join("original.json").exists());
     assert!(v
@@ -379,7 +381,7 @@ fn installed_list_verifies_exact_game_when_package_query_stale() {
     v.apps.replace(json!({"active":"com.launcher.brgame"}));
     let d = folder("fallback");
     assert!(run_here(&v, &d, Action::Focus).unwrap().game_ready);
-    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert_eq!(game_session(&v).unwrap(), Some(1537));
     assert!(!v
         .calls
         .borrow()
@@ -391,7 +393,31 @@ fn installed_list_verifies_exact_game_when_package_query_stale() {
 fn report_readback_never_uses_target_for_missing_cap() {
     assert_eq!(
         frame_limits(&json!({"max_frame_rate":"60.00","dynamic_adjust_frame_rate":true})),
-        (Some(60), Some(true))
+        (Some(60), Some(true), None)
     );
-    assert_eq!(frame_limits(&json!({})), (None, None));
+    assert_eq!(frame_limits(&json!({})), (None, None, None));
+}
+
+#[test]
+fn active_apk_without_pid_can_use_power_only() {
+    let mut v = vm();
+    v.pid = None;
+    v.online.set(true);
+    v.installed.set(false);
+    v.apps.replace(
+        json!({"active":"com.example.client","com.example.client":{"app_name":"Black Russia"}}),
+    );
+    assert_eq!(game_session(&v).unwrap(), None);
+    let d = folder("active_apk");
+    assert!(run_here(&v, &d, Action::Focus).unwrap().game_ready);
+    assert!(v.calls.borrow().iter().all(|c| c.contains("info")));
+    v.apps
+        .replace(json!({"active":"other.app","com.example.client":{"app_name":"BLACK RUSSIA"}}));
+    assert!(game_session(&v).is_err());
+    assert_eq!(
+        active_game(
+            &json!({"active":"com.example;abc","com.example;abc":{"app_name":"BLACK RUSSIA"}})
+        ),
+        None
+    );
 }
