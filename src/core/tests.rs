@@ -1,6 +1,8 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 struct Vm {
+    instance: Instance,
+    apps: RefCell<Value>,
     cfg: RefCell<Value>,
     online: Cell<bool>,
     bad_mode: Cell<bool>,
@@ -10,6 +12,8 @@ struct Vm {
 }
 fn vm() -> Vm {
     Vm {
+        instance: Instance::Main,
+        apps: RefCell::new(json!({})),
         cfg: RefCell::new(
             json!({"max_frame_rate":"100","resolution_mode":"tablet.1","resolution_width.custom":"1920.00000","resolution_height.custom":"1080.0","resolution_dpi.custom":280,"performance_cpu.custom":"4","performance_mem.custom":"6.0000","performance_mode":"middle","phone_number":"not for the backup"}),
         ),
@@ -21,12 +25,15 @@ fn vm() -> Vm {
     }
 }
 impl Manager for Vm {
+    fn instance(&self) -> Instance {
+        self.instance
+    }
     fn call(&self, args: &[&str]) -> Res<Value> {
-        assert_eq!(&args[1..3], &["-v", "0"]);
+        assert_eq!(&args[1..3], &["-v", self.instance.id()]);
         self.calls.borrow_mut().push(args.join(" "));
         Ok(match args {
             ["info", ..] => {
-                json!({"index":"0","is_process_started":self.online.get(),"is_android_started":self.online.get(),"headless_pid":"1537","created_timestamp":37})
+                json!({"index":self.instance.id(),"is_process_started":self.online.get(),"is_android_started":self.online.get(),"headless_pid":"1537","created_timestamp":37})
             }
             ["setting", _, _, "-aw"] => self.cfg.borrow().clone(),
             ["setting", _, _, kv @ ..] => {
@@ -45,6 +52,7 @@ impl Manager for Vm {
                 self.online.set(true);
                 Value::Null
             }
+            ["control", _, _, "app", "info", "-i"] => self.apps.borrow().clone(),
             ["control", _, _, "app", "info", "-pkg", pkg] => {
                 json!({"state":if *pkg==BLACK&&!self.installed.get(){"not_installed"}else if self.start.get(){"running"}else{"stopped"}})
             }
@@ -101,6 +109,7 @@ fn optional_cadence() {
 }
 #[test]
 fn json_formats() {
+    let parse = |b: &[u8]| super::parse(b, Instance::Main);
     assert_eq!(
         parse(br#"{"0":{"error_code":0,"is_process_started":true}}"#).unwrap()
             ["is_process_started"],
@@ -170,14 +179,23 @@ fn direct_open_running() {
     assert!(!d.0.join("original.json").exists())
 }
 #[test]
-fn missing_opens_market() {
+fn missing_never_opens_market_without_click() {
     let v = vm();
     v.online.set(true);
     v.installed.set(false);
     let d = folder("missing");
     assert!(!run_here(&v, &d, Action::Plain).unwrap().game_ready);
-    assert!(v.calls.borrow().last().unwrap().ends_with(PLAY));
+    assert!(!v
+        .calls
+        .borrow()
+        .iter()
+        .any(|a| a.contains("app launch") || a.contains(PLAY)));
     assert!(!run_here(&v, &d, Action::Market).unwrap().game_ready);
+    assert!(v
+        .calls
+        .borrow()
+        .iter()
+        .any(|a| a.contains("app launch") && a.contains(PLAY)));
 }
 #[test]
 fn fail_closed() {
@@ -201,7 +219,7 @@ fn wide_reply() {
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    assert_eq!(parse(&bytes).unwrap()["index"], "0");
+    assert_eq!(parse(&bytes, Instance::Main).unwrap()["index"], "0");
 }
 #[test]
 fn one_write_on_first_run_and_none_on_repeat() {
@@ -316,13 +334,64 @@ fn focus_does_not_boost_store() {
 #[test]
 fn only_live_default_vm_for_metrics() {
     for (index, running, pid) in [(1, true, 999), (0, false, 999), (0, true, 0), (0, true, -1)] {
-        assert!(
-            vm_pid(&json!({"index":index,"is_process_started":running,"headless_pid":pid}))
-                .is_none()
-        );
+        assert!(vm_pid(
+            &json!({"index":index,"is_process_started":running,"headless_pid":pid}),
+            Instance::Main
+        )
+        .is_none());
     }
     assert_eq!(
-        vm_pid(&json!({"index":"0","is_process_started":true,"headless_pid":"41"})),
+        vm_pid(
+            &json!({"index":"0","is_process_started":true,"headless_pid":"41"}),
+            Instance::Main
+        ),
         Some(41)
     );
+}
+
+#[test]
+fn second_instance_separate_settings_and_launch() {
+    let mut v = vm();
+    v.instance = Instance::Second;
+    let d = folder("vm1");
+    assert!(run_here(&v, &d, Action::Focus).unwrap().game_ready);
+    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert!(d.0.join("original-1.json").exists());
+    assert!(!d.0.join("original.json").exists());
+    assert!(v
+        .calls
+        .borrow()
+        .iter()
+        .all(|c| c.contains("-v 1") && !c.contains(PLAY)));
+    let raw = br#"{"0":{"index":0},"1":{"index":1}}"#;
+    assert_eq!(parse(raw, v.instance).unwrap()["index"], 1);
+}
+#[test]
+fn installed_list_verifies_exact_game_when_package_query_stale() {
+    let v = vm();
+    v.online.set(true);
+    v.installed.set(false);
+    v.apps
+        .replace(json!({"active":"com.android.vending","com.launcher.brgame.fake":{}}));
+    assert!(app_state(&v, BLACK).is_none());
+    v.apps.replace(json!({"com.launcher.brgame":{}}));
+    assert_eq!(app_state(&v, BLACK).as_deref(), Some("stopped"));
+    v.apps.replace(json!({"active":"com.launcher.brgame"}));
+    let d = folder("fallback");
+    assert!(run_here(&v, &d, Action::Focus).unwrap().game_ready);
+    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert!(!v
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c.contains("launch -pkg") || c.contains(PLAY)));
+}
+
+#[test]
+fn report_readback_never_uses_target_for_missing_cap() {
+    assert_eq!(
+        frame_limits(&json!({"max_frame_rate":"60.00","dynamic_adjust_frame_rate":true})),
+        (Some(60), Some(true))
+    );
+    assert_eq!(frame_limits(&json!({})), (None, None));
 }

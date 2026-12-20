@@ -1,5 +1,5 @@
 mod metrics;
-use crate::core::{parse, plan, Manager, Mode, Profile, Res};
+use crate::core::{parse, plan, Instance, Manager, Mode, Profile, Res};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -259,9 +259,9 @@ fn signer(path: &Path) -> Option<String> {
         result
     }
 }
-pub struct Exe(PathBuf);
+pub struct Exe(PathBuf, Instance);
 impl Exe {
-    pub fn open(path: PathBuf) -> Res<Self> {
+    pub fn open(path: PathBuf, instance: Instance) -> Res<Self> {
         if !named(&path) {
             return Err("Нужен MuMuManager.exe из папки установленного MuMuPlayer.".into());
         }
@@ -272,7 +272,7 @@ impl Exe {
         if fs::create_dir_all(&dir).is_ok() {
             let _ = fs::write(dir.join("manager.txt"), path.to_string_lossy().as_bytes());
         }
-        Ok(Self(path))
+        Ok(Self(path, instance))
     }
 }
 impl Exe {
@@ -302,7 +302,7 @@ impl Exe {
             {
                 if !status.success() {
                     return Err(
-                        "MuMuManager отклонил команду. Проверьте основной экземпляр № 0.".into(),
+                        "MuMuManager отклонил команду. Проверьте выбранный экземпляр.".into(),
                     );
                 }
                 let raw = match rx.recv_timeout(Duration::from_secs(3)) {
@@ -325,12 +325,15 @@ impl Exe {
 }
 
 impl Manager for Exe {
+    fn instance(&self) -> Instance {
+        self.1
+    }
     fn optimize_new_vm(&self, pid: u32) -> bool {
         unthrottle_vm(pid, &self.0)
     }
     fn call(&self, args: &[&str]) -> Res<Value> {
         let raw = self.raw(args, 24)?;
-        let result = parse(&raw);
+        let result = parse(&raw, self.1);
         if args.first() == Some(&"control")
             && !args.contains(&"info")
             && result.is_err()
@@ -344,7 +347,7 @@ impl Manager for Exe {
 }
 /// Request only timestamps for the confirmed game surface. No connect,
 /// permission, debug property, reset or write commands are issued.
-fn sample_game(manager: Option<PathBuf>) -> crate::frames::Frames {
+fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::Frames {
     let mut frames = crate::frames::Frames::default();
     frames.reason = "MuMu не найден";
     let Some(path) = manager else { return frames };
@@ -352,14 +355,14 @@ fn sample_game(manager: Option<PathBuf>) -> crate::frames::Frames {
         frames.reason = "MuMu не проверен";
         return frames;
     }
-    let exe = Exe(path);
+    let exe = Exe(path, instance);
     // Allow time to return to the game. Identify it by its exact surface,
     // since manager versions report different application state strings.
     thread::sleep(Duration::from_secs(3));
     let adb = |command: &str| {
-        exe.raw(&["adb", "-v", "0", "-c", command], 3)
+        exe.raw(&["adb", "-v", instance.id(), "-c", command], 3)
             .ok()
-            .map(|b| crate::frames::text(&b))
+            .map(|b| crate::frames::text(&b, instance.id()))
     };
     let mut surface = None;
     for attempt in 0..2 {
@@ -410,7 +413,11 @@ fn sample_game(manager: Option<PathBuf>) -> crate::frames::Frames {
     frames
 }
 
-pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> {
+pub fn probe(
+    selected: Option<PathBuf>,
+    instance: Instance,
+    progress: impl Fn(&str),
+) -> Res<String> {
     use windows_sys::Win32::System::{
         Performance::*,
         ProcessStatus::*,
@@ -424,7 +431,22 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             (GetSystemTimes(&mut i, &mut k, &mut u) != 0).then(|| (val(i), val(k) + val(u)))
         }
     }
-    let mut vm = selected.as_deref().and_then(metrics::Vm::detect);
+    let mut vm = selected
+        .as_deref()
+        .and_then(|path| metrics::Vm::detect(path, instance));
+    let (cap, dynamic) = selected
+        .as_ref()
+        .filter(|_| vm.is_some())
+        .and_then(|path| {
+            let exe = Exe(path.clone(), instance);
+            let raw = exe.raw(&["setting", "-v", instance.id(), "-aw"], 3).ok()?;
+            Some(crate::core::frame_limits(&parse(&raw, instance).ok()?))
+        })
+        .unwrap_or_default();
+    let bit = |v: Option<bool>| v.map(|b| u8::from(b).to_string()).unwrap_or_default();
+    let instance_id = instance.id();
+    let cap = cap.map(|c| c.to_string()).unwrap_or_default();
+    let dynamic = bit(dynamic);
     let mut min_avail = u64::MAX;
     let mut cpu_peak = 0.;
     let mut cpu_sum = 0.;
@@ -458,13 +480,13 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             PdhCollectQueryData(q);
         }
     }
-    let android = thread::spawn(move || sample_game(selected));
+    let android = thread::spawn(move || sample_game(selected, instance));
     let mut prev = times();
     if let Some(machine) = &mut vm {
         machine.sample(prev.map(|t| t.1), false);
     }
     let mut rows = vec![
-        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal".to_string(),
+        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal,mumu_instance,mumu_fps_cap,mumu_dynamic_fps,ac_power,windows_ac_best".to_string(),
     ];
     for n in 1..=30 {
         progress(&format!(
@@ -540,8 +562,9 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             .as_mut()
             .map(|m| m.sample(next.map(|t| t.1), gpu_ready))
             .unwrap_or_default();
+        let (ac, best) = crate::power::win::status();
         rows.push(format!(
-            "{n},{},{},{},{working},{},{},{},{},{},{}",
+            "{n},{},{},{},{working},{},{},{},{},{},{},{instance_id},{cap},{dynamic},{},{}",
             cpu.map(|v| v.to_string()).unwrap_or_default(),
             free.map(|v| v.to_string()).unwrap_or_default(),
             busy.map(|v| v.to_string()).unwrap_or_default(),
@@ -550,10 +573,9 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             sample.cpu.map(|v| format!("{v:.1}")).unwrap_or_default(),
             sample.mb.map(|v| v.to_string()).unwrap_or_default(),
             sample.gpu.map(|v| format!("{v:.1}")).unwrap_or_default(),
-            sample
-                .boosted
-                .map(|v| u8::from(v).to_string())
-                .unwrap_or_default()
+            bit(sample.boosted),
+            bit(ac),
+            bit(best)
         ));
     }
     if q != 0 {
@@ -726,6 +748,8 @@ impl Drop for Priority {
     }
 }
 pub struct Focus {
+    power: Option<crate::power::Boost<crate::power::win::Windows>>,
+    instance: Instance,
     priority: Priority,
     path: PathBuf,
     pid: u32,
@@ -734,14 +758,24 @@ pub struct Focus {
     missed: bool,
 }
 impl Focus {
-    pub fn restore(&self) -> bool {
-        self.priority.restore()
+    pub fn power_status(&self) -> &'static str {
+        self.power
+            .as_ref()
+            .map(|b| b.description)
+            .unwrap_or("питание без изменений")
+    }
+    pub fn restore(&mut self) -> bool {
+        let power_ok = self.power.as_mut().is_none_or(|b| b.restore());
+        self.priority.restore() && power_ok
     }
 
     // A cheap local handle check detects VM shutdown. Check for an Android
     // app exit less often, off the UI thread, tolerating one missed reply.
     pub fn active(&mut self, allow_query: bool) -> bool {
         use std::sync::mpsc::TryRecvError;
+        if let Some(b) = &mut self.power {
+            b.poll();
+        }
         if !self.priority.active() {
             return false;
         }
@@ -762,12 +796,13 @@ impl Focus {
         if allow_query && self.checked.elapsed() >= Duration::from_secs(wait) {
             let path = self.path.clone();
             let pid = self.pid;
+            let instance = self.instance;
             let (tx, rx) = std::sync::mpsc::channel();
             self.check = Some(rx);
             thread::spawn(move || {
                 let ok = named(&path)
                     && is_netease(&path)
-                    && crate::core::game_pid(&Exe(path)).ok() == Some(pid);
+                    && crate::core::game_pid(&Exe(path, instance)).ok() == Some(pid);
                 let _ = tx.send(ok);
             });
         }
@@ -802,6 +837,10 @@ pub fn focus(m: Exe) -> Res<Focus> {
             return Err("MuMu не подтвердил приоритет.".into());
         }
         Ok(Focus {
+            power: root().ok().map(|dir| {
+                crate::power::Boost::start(crate::power::win::Windows, dir.join("power-ac.txt"))
+            }),
+            instance: m.1,
             priority,
             path: m.0,
             pid,
@@ -832,6 +871,8 @@ fn focus_restores_child_priority() {
         let set = SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS);
         let changed = GetPriorityClass(handle);
         let mut focus = Focus {
+            power: None,
+            instance: Instance::Main,
             priority: guard,
             path: PathBuf::new(),
             pid: child.id(),

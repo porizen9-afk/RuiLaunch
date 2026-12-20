@@ -1,9 +1,9 @@
-//! Optional Android presentation timing for the game surface in MuMu #0.
+//! Optional Android presentation timing for the game surface in the selected MuMu instance.
 //! All queries are read-only. No reset of SurfaceFlinger statistics.
 use crate::core::BLACK;
 use serde_json::Value;
 
-pub fn text(bytes: &[u8]) -> String {
+pub fn text(bytes: &[u8], index: &str) -> String {
     let source = if bytes.starts_with(&[255, 254]) {
         String::from_utf16_lossy(
             &bytes[2..]
@@ -46,9 +46,11 @@ pub fn text(bytes: &[u8]) -> String {
         {
             return String::new();
         }
-        match ["0", "data", "stdout", "output", "result", "out", "response"]
-            .iter()
-            .find_map(|k| node.get(*k))
+        match [
+            index, "data", "stdout", "output", "result", "out", "response",
+        ]
+        .iter()
+        .find_map(|k| node.get(*k))
         {
             Some(v) => node = v,
             None => return String::new(),
@@ -160,6 +162,9 @@ impl Frames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn text(bytes: &[u8]) -> String {
+        super::text(bytes, "0")
+    }
     fn dump(start: u64, n: u64, period: u64) -> String {
         let mut s = "16666667\n0 0 0\n0 9223372036854775807 1\n".to_string();
         for i in 0..n {

@@ -28,13 +28,15 @@ pub(super) struct Sample {
 }
 
 impl Vm {
-    pub(super) fn detect(manager: &Path) -> Option<Self> {
+    pub(super) fn detect(manager: &Path, instance: super::Instance) -> Option<Self> {
         if !named(manager) || !is_netease(manager) {
             return None;
         }
-        let data = Exe(manager.to_owned()).raw(&["info", "-v", "0"], 3).ok()?;
-        let info = parse(&data).ok()?;
-        let pid = crate::core::vm_pid(&info)?;
+        let data = Exe(manager.to_owned(), instance)
+            .raw(&["info", "-v", instance.id()], 3)
+            .ok()?;
+        let info = parse(&data, instance).ok()?;
+        let pid = crate::core::vm_pid(&info, instance)?;
         let vm = Self::open(pid)?;
         unsafe {
             check_vm(vm.handle.as_raw_handle(), manager)?;

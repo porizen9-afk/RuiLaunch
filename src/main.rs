@@ -3,6 +3,7 @@ mod core;
 mod frames;
 #[cfg(windows)]
 mod platform;
+mod power;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]

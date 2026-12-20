@@ -1,5 +1,5 @@
 use crate::{
-    core::{self, Action, Mode, Outcome, Res},
+    core::{self, Action, Instance, Mode, Outcome, Res},
     platform::{self, wide, System},
 };
 use std::{
@@ -28,7 +28,7 @@ const RED: u32 = 0xff5948;
 const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
-const IDS: [(i32, &str, i32, i32, i32, i32); 8] = [
+const IDS: [(i32, &str, i32, i32, i32, i32); 9] = [
     (101, "Оптимизировать и играть", 26, 411, 338, 54),
     (102, "Google Play", 554, 411, 120, 54),
     (108, "Игра + фокус", 374, 411, 170, 54),
@@ -36,6 +36,7 @@ const IDS: [(i32, &str, i32, i32, i32, i32); 8] = [
     (104, "Без изменений", 165, 477, 144, 36),
     (105, "Вернуть настройки", 502, 477, 180, 36),
     (106, "Замер ПК и игры", 328, 477, 154, 36),
+    (109, "MuMu № 0", 260, 10, 180, 36),
     (107, "Режим", 26, 265, 170, 76),
 ];
 enum Status {
@@ -44,6 +45,7 @@ enum Status {
     Done(Res<Outcome>),
 }
 struct App {
+    instance: Cell<Instance>,
     focus: RefCell<Option<platform::Focus>>,
     mode: Cell<Mode>,
     dpi: i32,
@@ -163,7 +165,7 @@ impl Canvas {
     unsafe fn text(&self, s: &str, x: i32, y: i32, w: i32, h: i32, sz: i32, wt: i32, c: u32) {
         self.label(s, x, y, w, h, sz, wt, c, DT_SINGLELINE | DT_VCENTER)
     }
-    unsafe fn banner(&self) {
+    unsafe fn banner(&self, instance: Instance) {
         // Procedural sunset, cut skyline and mountain road. No bitmap assets.
         let dc = self.0;
         let saved = SaveDC(dc);
@@ -279,7 +281,7 @@ impl Canvas {
         self.text("BLACK", 25, 67, 290, 60, 54, 900, WHITE);
         self.text("RUSSIA", 25, 118, 302, 60, 54, 900, RED);
         self.text(
-            "MuMuPlayer    /    Эмулятор № 0",
+            &format!("MuMuPlayer    /    Эмулятор № {}", instance.id()),
             29,
             181,
             343,
@@ -310,7 +312,7 @@ impl Canvas {
             MINT,
             DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
         );
-        self.banner();
+        self.banner(a.instance.get());
         let p = sys.profile;
         self.text("АВТОПРОФИЛЬ", 27, 229, 151, 28, 13, 700, WHITE);
         let refresh = if sys.hz > 1 {
@@ -372,7 +374,13 @@ impl Canvas {
         let Some(&(id, label, _, _, w, h)) = IDS.iter().find(|t| t.0 == d.CtlID as i32) else {
             return;
         };
-        let label = if id == 108 && a.focus.borrow().is_some() {
+        let label = if id == 109 {
+            if a.instance.get() == Instance::Main {
+                "MuMu № 0   ⇄"
+            } else {
+                "MuMu № 1   ⇄"
+            }
+        } else if id == 108 && a.focus.borrow().is_some() {
             "Снять фокус"
         } else {
             label
@@ -402,7 +410,7 @@ impl Canvas {
             }
             return;
         }
-        if primary || id == 102 || id == 108 || down {
+        if primary || id == 102 || id == 108 || id == 109 || down {
             self.panel(
                 0,
                 0,
@@ -463,24 +471,27 @@ impl App {
     unsafe fn lock(&self, window: HWND, busy: bool) {
         let exists = platform::root()
             .ok()
-            .is_some_and(|p| p.join("original.json").exists());
+            .is_some_and(|p| p.join(self.instance.get().backup()).exists());
         for &(id, ..) in &IDS {
             EnableWindow(
                 GetDlgItem(window, id),
-                (!busy && (id != 105 || exists)) as i32,
+                (!busy
+                    && (id != 105 || exists)
+                    && (!matches!(id, 103 | 109) || self.focus.borrow().is_none()))
+                    as i32,
             );
         }
     }
     unsafe fn stop_focus(&self, hwnd: HWND, manual: bool) {
         KillTimer(hwnd, 3);
         KillTimer(hwnd, 4);
-        let Some(focus) = self.focus.borrow_mut().take() else {
+        let Some(mut focus) = self.focus.borrow_mut().take() else {
             return;
         };
         let restored = focus.restore();
         drop(focus);
         let msg = if !restored {
-            "Проверьте приоритет MuMu. Для сброса перезапустите эмулятор."
+            "Не всё удалось вернуть. Проверьте режим питания Windows и приоритет MuMu."
         } else if manual {
             "Фокус выключен."
         } else {
@@ -489,6 +500,7 @@ impl App {
         if manual || self.rx.borrow().is_none() {
             self.note(hwnd, msg.into(), if restored { MINT } else { RED });
         }
+        self.lock(hwnd, self.rx.borrow().is_some());
         let btn = GetDlgItem(hwnd, 108);
         SetWindowTextW(btn, wide("Игра + фокус").as_ptr());
         InvalidateRect(btn, null(), 0);
@@ -499,6 +511,31 @@ impl App {
         }
         KillTimer(hwnd, 2);
         KillTimer(hwnd, 4);
+        let instance = self.instance.get();
+        if matches!(id, 103 | 109) && self.focus.borrow().is_some() {
+            return;
+        }
+        if id == 109 {
+            let new = if instance == Instance::Main {
+                Instance::Second
+            } else {
+                Instance::Main
+            };
+            self.instance.set(new);
+            let btn = GetDlgItem(hwnd, 109);
+            SetWindowTextW(btn, wide(&format!("MuMu № {}", new.id())).as_ptr());
+            self.note(
+                hwnd,
+                format!(
+                    "Выбран MuMu № {}. Выберите тот экземпляр, где установлена игра.",
+                    new.id()
+                ),
+                MINT,
+            );
+            self.lock(hwnd, false);
+            InvalidateRect(btn, null(), 0);
+            return;
+        }
         if id == 107 {
             self.mode.set(self.mode.get().next());
             self.system.replace(platform::system(self.mode.get()));
@@ -524,7 +561,7 @@ impl App {
             self.lock(hwnd, true);
             SetTimer(hwnd, 1, 150, None);
             std::thread::spawn(move || {
-                let result = platform::probe(selected, |s| {
+                let result = platform::probe(selected, instance, |s| {
                     let _ = tx.send(Status::Progress(s.into()));
                 });
                 let _ = tx.send(Status::Done(result.map(|message| Outcome {
@@ -563,8 +600,11 @@ impl App {
         if action == Action::Restore
             && MessageBoxW(
                 hwnd,
-                wide("Вернуть сохранённые значения FPS, разрешения, ядер и памяти для MuMu № 0?")
-                    .as_ptr(),
+                wide(&format!(
+                    "Вернуть сохранённые значения FPS, разрешения, ядер и памяти для MuMu № {}?",
+                    instance.id()
+                ))
+                .as_ptr(),
                 wide("RuiLaunch").as_ptr(),
                 MB_YESNO | MB_ICONQUESTION,
             ) != IDYES
@@ -580,7 +620,7 @@ impl App {
         SetTimer(hwnd, 1, 150, None);
         std::thread::spawn(move || {
             let result = (|| -> Res<Status> {
-                let manager = platform::Exe::open(path.clone())?;
+                let manager = platform::Exe::open(path.clone(), instance)?;
                 let out = core::run(
                     &manager,
                     &platform::root()?,
@@ -591,6 +631,11 @@ impl App {
                         let _ = tx.send(Status::Progress(s.to_owned()));
                     },
                 )?;
+                if out.game_ready {
+                    if let Ok(dir) = platform::root() {
+                        let _ = std::fs::write(dir.join("instance.txt"), instance.id());
+                    }
+                }
                 if action == Action::Focus && out.game_ready {
                     let _ = tx.send(Status::Progress(
                         "Проверяю процесс игры и приоритет MuMu…".into(),
@@ -619,12 +664,17 @@ impl App {
                     self.rx.replace(None);
                     match done {
                         Ok(Status::Focused(guard, summary)) => {
+                            let power = guard.power_status();
                             self.focus.replace(Some(guard));
                             let btn = GetDlgItem(hwnd, 108);
                             SetWindowTextW(btn, wide("Снять фокус").as_ptr());
                             InvalidateRect(btn, null(), 0);
                             offer_close(hwnd);
-                            self.note(hwnd,format!("Фокус включён · {summary}\nЧерез 6 с окно свернётся. Для отмены нажмите «Снять фокус»."),MINT);
+                            self.note(
+                                hwnd,
+                                format!("Фокус · {power} · сверну окно через 6 с\n{summary}"),
+                                MINT,
+                            );
                             SetTimer(hwnd, 3, 2000, None);
                             SetTimer(hwnd, 4, 6000, None);
                         }
@@ -768,11 +818,20 @@ pub fn show() {
         let vm = platform::find();
         let found = vm.is_some();
         let msg = if found {
-            "«Игра + фокус» повышает приоритет MuMu. Для смены профиля закройте эмулятор перед запуском."
+            "«Игра + фокус» временно повышает приоритет MuMu и включает максимальную производительность от сети."
         } else {
             "Выберите MuMuManager.exe из папки установленного MuMuPlayer. Обычно он лежит в nx_main или shell."
         };
+        let selected = platform::root()
+            .ok()
+            .and_then(|dir| std::fs::read_to_string(dir.join("instance.txt")).ok());
+        let instance = if selected.as_deref() == Some("1") {
+            Instance::Second
+        } else {
+            Instance::Main
+        };
         let app = App {
+            instance: Cell::new(instance),
             focus: RefCell::new(None),
             mode: Cell::new(Mode::Auto),
             dpi,
@@ -803,6 +862,11 @@ pub fn show() {
             return;
         }
         for (id, label, x, y, w, height) in IDS {
+            let label = if id == 109 && instance == Instance::Second {
+                "MuMu № 1"
+            } else {
+                label
+            };
             CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
@@ -821,6 +885,11 @@ pub fn show() {
         STATE.with(|cell| cell.get().unwrap().lock(window, false));
         ShowWindow(window, SW_SHOW);
         SetFocus(GetDlgItem(window, 101));
+        if let Ok(dir) = platform::root() {
+            crate::power::recover(crate::power::win::Windows, dir.join("power-ac.txt"), || {
+                MessageBoxW(window,wide("После прошлого сеанса осталась максимальная производительность. Вернуть прежний режим питания от сети?").as_ptr(),wide("RuiLaunch").as_ptr(),MB_YESNO|MB_ICONQUESTION)==IDYES
+            });
+        }
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             if message.message == WM_KEYDOWN && message.wParam == 13 {

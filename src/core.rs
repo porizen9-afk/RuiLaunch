@@ -88,7 +88,28 @@ pub fn plan(cores: u32, ram_mb: u64, _battery: bool, hz: u32, mode: Mode) -> Pro
         resolution,
     }
 }
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum Instance {
+    #[default]
+    Main,
+    Second,
+}
+impl Instance {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Main => "0",
+            Self::Second => "1",
+        }
+    }
+    pub fn backup(self) -> &'static str {
+        match self {
+            Self::Main => "original.json",
+            Self::Second => "original-1.json",
+        }
+    }
+}
 pub trait Manager {
+    fn instance(&self) -> Instance;
     fn call(&self, args: &[&str]) -> Res<Value>;
     fn optimize_new_vm(&self, _pid: u32) -> bool {
         false
@@ -112,7 +133,7 @@ fn flag(v: &Value, k: &str) -> Option<bool> {
         _ => None,
     }
 }
-pub fn parse(raw: &[u8]) -> Res<Value> {
+pub fn parse(raw: &[u8], instance: Instance) -> Res<Value> {
     let unicode;
     let s = if raw.starts_with(&[0xff, 0xfe]) {
         unicode = String::from_utf16_lossy(
@@ -140,12 +161,14 @@ pub fn parse(raw: &[u8]) -> Res<Value> {
         for k in ["error_code", "errcode", "err_code"] {
             if let Some(c) = field(v, k) {
                 if c != "0" {
-                    return Err(format!("MuMu вернул ошибку {c}. Проверьте экземпляр № 0."));
+                    return Err(format!(
+                        "MuMu вернул ошибку {c}. Проверьте выбранный экземпляр."
+                    ));
                 }
             }
         }
         let next = v
-            .get("0")
+            .get(instance.id())
             .or_else(|| v.get("data"))
             .or_else(|| v.get("result").filter(|x| x.is_object()))
             .or_else(|| v.get("settings"))
@@ -173,8 +196,17 @@ fn sane(k: &str, s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && s.parse::<f64>().is_ok_and(|n| (0.0..=32768.).contains(&n))
 }
+pub fn frame_limits(v: &Value) -> (Option<u32>, Option<bool>) {
+    (
+        field(v, FPS)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| (1.0..=1000.0).contains(n))
+            .map(|n| n.round() as u32),
+        flag(v, "dynamic_adjust_frame_rate"),
+    )
+}
 fn read(m: &impl Manager) -> Res<Values> {
-    let v = m.call(&["setting", "-v", "0", "-aw"])?;
+    let v = m.call(&["setting", "-v", m.instance().id(), "-aw"])?;
     let mut out = Values::new();
     for k in KEYS {
         if let Some(val) = field(&v, k).filter(|s| sane(k, s)) {
@@ -198,7 +230,7 @@ fn write_checked(m: &impl Manager, keys: &Values) -> Res<()> {
     if keys.is_empty() {
         return Ok(());
     }
-    let mut args = vec!["setting", "-v", "0"];
+    let mut args = vec!["setting", "-v", m.instance().id()];
     for k in KEYS {
         if let Some(val) = keys.get(k) {
             args.extend(["-k", k, "-val", val]);
@@ -215,9 +247,11 @@ fn write_checked(m: &impl Manager, keys: &Values) -> Res<()> {
     }
 }
 fn info(m: &impl Manager) -> Res<Value> {
-    let v = m.call(&["info", "-v", "0"])?;
-    if field(&v, "index").is_some_and(|id| id != "0") || flag(&v, "is_process_started").is_none() {
-        return Err("Не найден основной эмулятор MuMu № 0. Запустите его один раз.".into());
+    let v = m.call(&["info", "-v", m.instance().id()])?;
+    if field(&v, "index").is_some_and(|id| id != m.instance().id())
+        || flag(&v, "is_process_started").is_none()
+    {
+        return Err("Выбранный экземпляр MuMu не найден. Проверьте номер.".into());
     }
     Ok(v)
 }
@@ -405,10 +439,12 @@ impl Outcome {
     }
 }
 fn app(m: &impl Manager, pkg: &str, cmd: &str) -> Res<Value> {
-    m.call(&["control", "-v", "0", "app", cmd, "-pkg", pkg])
+    m.call(&["control", "-v", m.instance().id(), "app", cmd, "-pkg", pkg])
 }
-pub fn vm_pid(v: &Value) -> Option<u32> {
-    if field(v, "index").is_some_and(|n| n != "0") || flag(v, "is_process_started") != Some(true) {
+pub fn vm_pid(v: &Value, instance: Instance) -> Option<u32> {
+    if field(v, "index").is_some_and(|n| n != instance.id())
+        || flag(v, "is_process_started") != Some(true)
+    {
         return None;
     }
     field(v, "headless_pid")?
@@ -416,15 +452,32 @@ pub fn vm_pid(v: &Value) -> Option<u32> {
         .ok()
         .filter(|pid| *pid > 0)
 }
+// During boot MuMu can report not_installed before Android finishes indexing.
+fn app_state(m: &impl Manager, pkg: &str) -> Option<String> {
+    let state = app(m, pkg, "info").ok().and_then(|v| field(&v, "state"));
+    if matches!(state.as_deref(), Some("running" | "stopped")) {
+        return state;
+    }
+    let list = m
+        .call(&["control", "-v", m.instance().id(), "app", "info", "-i"])
+        .ok()?;
+    if list["active"] == pkg {
+        Some("running".into())
+    } else if list.get(pkg).is_some_and(Value::is_object) {
+        Some("stopped".into())
+    } else {
+        None
+    }
+}
 pub fn game_pid(m: &impl Manager) -> Res<u32> {
     let v = info(m)?;
     if flag(&v, "is_android_started") != Some(true)
         || flag(&v, "is_process_started") != Some(true)
-        || field(&app(m, BLACK, "info")?, "state").as_deref() != Some("running")
+        || app_state(m, BLACK).as_deref() != Some("running")
     {
-        return Err("Откройте Black Russia в MuMu № 0 и повторите.".into());
+        return Err("Откройте Black Russia в выбранном MuMu и повторите.".into());
     }
-    vm_pid(&v).ok_or_else(|| "MuMu не сообщил PID виртуальной машины.".into())
+    vm_pid(&v, m.instance()).ok_or_else(|| "MuMu не сообщил PID виртуальной машины.".into())
 }
 pub fn run(
     m: &impl Manager,
@@ -434,13 +487,14 @@ pub fn run(
     action: Action,
     progress: impl Fn(&str),
 ) -> Res<Outcome> {
-    progress("Проверяю основной эмулятор MuMu № 0…");
+    progress(&format!("Проверяю MuMu № {}…", m.instance().id()));
     let v = info(m)?;
     let store = Store {
-        file: root.join("original.json"),
+        file: root.join(m.instance().backup()),
         identity: format!(
-            "{}|0|{}",
+            "{}|{}|{}",
             path.to_lowercase(),
+            m.instance().id(),
             field(&v, "created_timestamp").unwrap_or_default()
         ),
     };
@@ -471,7 +525,7 @@ pub fn run(
     };
     if !running {
         progress("Запускаю MuMu. Ожидаю готовности Android…");
-        m.call(&["control", "-v", "0", "launch"])?;
+        m.call(&["control", "-v", m.instance().id(), "launch"])?;
     }
     let start = Instant::now();
     if !running || flag(&v, "is_android_started") != Some(true) {
@@ -502,7 +556,23 @@ pub fn run(
         }
     }
     progress(&format!("Android готов. Открываю {label}…"));
-    let state = app(m, pkg, "info").ok().and_then(|v| field(&v, "state"));
+    let mut state = app_state(m, pkg);
+    if state.is_none() {
+        progress("Жду список установленных приложений Android…");
+        for _ in 0..2 {
+            sleep(Duration::from_millis(900));
+            state = app_state(m, pkg);
+            if state.is_some() {
+                break;
+            }
+        }
+    }
+    if state.is_none() {
+        return Ok(Outcome::note(format!(
+            "MuMu № {} не подтвердил установку {label}. Проверьте номер эмулятора вверху.",
+            m.instance().id()
+        )));
+    }
     // Never relaunch the activity just to change the VM's Windows priority.
     if action == Action::Focus && state.as_deref() == Some("running") {
         return Ok(Outcome {
@@ -510,33 +580,14 @@ pub fn run(
             game_ready: true,
         });
     }
-    if state.as_deref() == Some("not_installed") {
-        if pkg == PLAY {
-            return Err("В этом экземпляре MuMu нет Google Play.".into());
-        }
-        app(m, PLAY, "launch")?;
-        return Ok(Outcome::note(
-            "В MuMu № 0 игра не найдена. Проверьте экземпляр и установку в Google Play.".into(),
-        ));
-    }
     app(m, pkg, "launch")?;
     for _ in 0..6 {
         sleep(Duration::from_millis(1100));
-        match app(m, pkg, "info")
-            .ok()
-            .and_then(|v| field(&v, "state"))
-            .as_deref()
-        {
-            Some("running") => {
-                return Ok(Outcome {
-                    message: format!("{label} · {summary}"),
-                    game_ready: pkg == BLACK,
-                })
-            }
-            Some("not_installed") => {
-                return Err(format!("Приложение {label} не установлено в MuMu № 0."))
-            }
-            _ => {}
+        if app_state(m, pkg).as_deref() == Some("running") {
+            return Ok(Outcome {
+                message: format!("{label} · {summary}"),
+                game_ready: pkg == BLACK,
+            });
         }
     }
     Ok(Outcome::note(format!(
