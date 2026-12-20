@@ -14,16 +14,36 @@ pub fn text(bytes: &[u8]) -> String {
     } else {
         String::from_utf8_lossy(bytes).into_owned()
     };
-    let Ok(data) = serde_json::from_str::<Value>(source.trim().trim_start_matches('\u{feff}'))
-    else {
-        return source;
-    };
+    let raw = source.trim().trim_start_matches('\u{feff}');
+    let parsed = serde_json::from_str::<Value>(raw).ok().or_else(|| {
+        // Some manager versions print a banner before their JSON response.
+        let start = raw.find('{')?;
+        serde_json::from_str(&raw[start..]).ok()
+    });
+    let Some(data) = parsed else { return source };
     let mut node = &data;
     for _ in 0..5 {
         if let Some(s) = node.as_str() {
             return s.into();
         }
-        if node.get("error_code").is_some_and(|c| c != 0 && c != "0") {
+        if let Some(rows) = node.as_array() {
+            if rows.len() == 1 {
+                node = &rows[0];
+                continue;
+            }
+            if rows.iter().all(Value::is_string) {
+                return rows
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            return String::new();
+        }
+        if ["error_code", "errcode", "err_code"]
+            .iter()
+            .any(|k| node.get(k).is_some_and(|c| c != 0 && c != "0"))
+        {
             return String::new();
         }
         match ["0", "data", "stdout", "output", "result", "out", "response"]
@@ -165,6 +185,16 @@ mod tests {
         }
         assert_eq!(text(br#"{"0":{"output":"a\nb"}}"#), "a\nb");
         assert!(text(br#"{"0":{"output":"noise","error_code":2}}"#).is_empty());
+    }
+    #[test]
+    fn adb_wrapped_output() {
+        let reply = br#"MuMu
+{"data":[{"stdout":["not this one","SurfaceView - com.launcher.brgame/.Game#0"]}]}"#;
+        assert_eq!(
+            layer(&text(reply)),
+            Some("SurfaceView - com.launcher.brgame/.Game#0")
+        );
+        assert!(text(br#"{"result":"abc","errcode":"1"}"#).is_empty());
     }
     #[test]
     fn rolling_samples() {

@@ -120,7 +120,7 @@ fn settings_and_restore() {
     let d = folder("restore");
     let before = read(&v).unwrap();
     let result = run_here(&v, &d, Action::Game).unwrap();
-    assert!(result.auto_exit && result.message.contains("60 FPS"));
+    assert!(result.game_ready && result.message.contains("60 FPS"));
     assert!(v
         .calls
         .borrow()
@@ -161,7 +161,7 @@ fn direct_open_running() {
     let v = vm();
     v.online.set(true);
     let d = folder("open");
-    assert!(run_here(&v, &d, Action::Game).unwrap().auto_exit);
+    assert!(run_here(&v, &d, Action::Game).unwrap().game_ready);
     assert!(!v
         .calls
         .borrow()
@@ -175,9 +175,9 @@ fn missing_opens_market() {
     v.online.set(true);
     v.installed.set(false);
     let d = folder("missing");
-    assert!(!run_here(&v, &d, Action::Plain).unwrap().auto_exit);
+    assert!(!run_here(&v, &d, Action::Plain).unwrap().game_ready);
     assert!(v.calls.borrow().last().unwrap().ends_with(PLAY));
-    assert!(!run_here(&v, &d, Action::Market).unwrap().auto_exit);
+    assert!(!run_here(&v, &d, Action::Market).unwrap().game_ready);
 }
 #[test]
 fn fail_closed() {
@@ -270,4 +270,59 @@ fn optional_ninety() {
     let p = plan(6, 7580, false, 60, Mode::Balanced.next());
     assert_eq!((p.fps, p.resolution), (90, None));
     assert_eq!(Mode::Turbo.next(), Mode::Auto);
+}
+
+#[test]
+fn focus_reuses_running_game_without_changes() {
+    let v = vm();
+    v.online.set(true);
+    v.start.set(true);
+    let d = folder("focus_active");
+    assert!(run_here(&v, &d, Action::Focus).unwrap().game_ready);
+    assert_eq!(game_pid(&v).unwrap(), 1537);
+    assert!(v.calls.borrow().iter().all(|c| c.contains("info")));
+    assert!(!d.0.join("original.json").exists());
+}
+#[test]
+fn focus_from_cold_start_uses_selected_cap_once() {
+    let v = vm();
+    let d = folder("focus_start");
+    let p = plan(6, 7580, false, 60, Mode::Turbo);
+    let result = run(&v, &d.0, "manager.exe", p, Action::Focus, |_| {}).unwrap();
+    assert!(result.game_ready);
+    assert_eq!(read(&v).unwrap()[FPS], "90");
+    assert_eq!(read(&v).unwrap()[MODE], "tablet.1");
+    assert_eq!(
+        v.calls
+            .borrow()
+            .iter()
+            .filter(|c| c.contains("app launch"))
+            .count(),
+        1
+    );
+    assert!(d.0.join("original.json").is_file());
+    assert_eq!(game_pid(&v).unwrap(), 1537);
+}
+#[test]
+fn focus_does_not_boost_store() {
+    let v = vm();
+    v.online.set(true);
+    v.installed.set(false);
+    let d = folder("focus_store");
+    assert!(!run_here(&v, &d, Action::Focus).unwrap().game_ready);
+    assert!(game_pid(&v).is_err());
+}
+
+#[test]
+fn only_live_default_vm_for_metrics() {
+    for (index, running, pid) in [(1, true, 999), (0, false, 999), (0, true, 0), (0, true, -1)] {
+        assert!(
+            vm_pid(&json!({"index":index,"is_process_started":running,"headless_pid":pid}))
+                .is_none()
+        );
+    }
+    assert_eq!(
+        vm_pid(&json!({"index":"0","is_process_started":true,"headless_pid":"41"})),
+        Some(41)
+    );
 }

@@ -29,9 +29,9 @@ const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
 const IDS: [(i32, &str, i32, i32, i32, i32); 8] = [
-    (101, "Оптимизировать и играть", 26, 411, 421, 54),
-    (102, "Google Play", 457, 411, 114, 54),
-    (108, "Фокус", 580, 411, 94, 54),
+    (101, "Оптимизировать и играть", 26, 411, 338, 54),
+    (102, "Google Play", 554, 411, 120, 54),
+    (108, "Игра + фокус", 374, 411, 170, 54),
     (103, "Выбрать MuMu", 15, 477, 143, 36),
     (104, "Без изменений", 165, 477, 144, 36),
     (105, "Вернуть настройки", 502, 477, 180, 36),
@@ -39,7 +39,7 @@ const IDS: [(i32, &str, i32, i32, i32, i32); 8] = [
     (107, "Режим", 26, 265, 170, 76),
 ];
 enum Status {
-    Focused(Res<platform::Focus>),
+    Focused(platform::Focus, String),
     Progress(String),
     Done(Res<Outcome>),
 }
@@ -373,7 +373,7 @@ impl Canvas {
             return;
         };
         let label = if id == 108 && a.focus.borrow().is_some() {
-            "Снять"
+            "Снять фокус"
         } else {
             label
         };
@@ -425,17 +425,19 @@ impl Canvas {
             0x818a99
         } else if primary {
             0x141418
+        } else if id == 108 {
+            MINT
         } else if id == 102 {
             WHITE
         } else {
             DIM
         };
         if primary {
-            self.poly(&[(56, 18), (56, 36), (70, 27)], color)
+            self.poly(&[(22, 18), (22, 36), (36, 27)], color)
         }
         self.label(
             label,
-            if primary { 8 } else { 0 },
+            if primary { 20 } else { 0 },
             if down { 1 } else { 0 },
             w,
             h,
@@ -469,11 +471,34 @@ impl App {
             );
         }
     }
+    unsafe fn stop_focus(&self, hwnd: HWND, manual: bool) {
+        KillTimer(hwnd, 3);
+        KillTimer(hwnd, 4);
+        let Some(focus) = self.focus.borrow_mut().take() else {
+            return;
+        };
+        let restored = focus.restore();
+        drop(focus);
+        let msg = if !restored {
+            "Проверьте приоритет MuMu. Для сброса перезапустите эмулятор."
+        } else if manual {
+            "Фокус выключен."
+        } else {
+            "Игра или приоритет MuMu больше не подтверждены. Фокус выключен."
+        };
+        if manual || self.rx.borrow().is_none() {
+            self.note(hwnd, msg.into(), if restored { MINT } else { RED });
+        }
+        let btn = GetDlgItem(hwnd, 108);
+        SetWindowTextW(btn, wide("Игра + фокус").as_ptr());
+        InvalidateRect(btn, null(), 0);
+    }
     unsafe fn click(&self, hwnd: HWND, id: i32) {
         if self.rx.borrow().is_some() {
             return;
         }
         KillTimer(hwnd, 2);
+        KillTimer(hwnd, 4);
         if id == 107 {
             self.mode.set(self.mode.get().next());
             self.system.replace(platform::system(self.mode.get()));
@@ -482,33 +507,14 @@ impl App {
                 Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
                 Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Далее 648p.",
                 Mode::Balanced=>"648p · 1152 × 648, на 19% меньше пикселей, чем в 720p. Далее 90 FPS.",
-Mode::Turbo=>"Пробный лимит 90 FPS с исходным разрешением. Возможен дополнительный нагрев.",
+                Mode::Turbo=>"Пробный лимит 90 FPS с исходным разрешением. Возможен дополнительный нагрев.",
             };
             self.note(hwnd, text.into(), MINT);
             InvalidateRect(GetDlgItem(hwnd, 107), null(), 0);
             return;
         }
-        if id == 108 {
-            if self.focus.borrow_mut().take().is_some() {
-                self.note(
-                    hwnd,
-                    "Фокус выключен. Запрошен возврат обычного приоритета.".into(),
-                    MINT,
-                );
-                InvalidateRect(GetDlgItem(hwnd, 108), null(), 0);
-                return;
-            }
-            let Some(path) = self.vm.borrow().clone().or_else(|| platform::select(hwnd)) else {
-                return;
-            };
-            let (tx, rx) = channel();
-            self.rx.replace(Some(rx));
-            self.lock(hwnd, true);
-            SetTimer(hwnd, 1, 150, None);
-            self.note(hwnd, "Ищу Black Russia в MuMu № 0…".into(), MINT);
-            std::thread::spawn(move || {
-                let _ = tx.send(Status::Focused(platform::focus(path)));
-            });
+        if id == 108 && self.focus.borrow().is_some() {
+            self.stop_focus(hwnd, true);
             return;
         }
         if id == 106 {
@@ -523,13 +529,14 @@ Mode::Turbo=>"Пробный лимит 90 FPS с исходным разреш�
                 });
                 let _ = tx.send(Status::Done(result.map(|message| Outcome {
                     message,
-                    auto_exit: false,
+                    game_ready: false,
                 })));
             });
             return;
         }
         let action = match id {
             101 => Action::Game,
+            108 => Action::Focus,
             102 => Action::Market,
             104 => Action::Plain,
             105 => Action::Restore,
@@ -572,9 +579,9 @@ Mode::Turbo=>"Пробный лимит 90 FPS с исходным разреш�
         self.lock(hwnd, true);
         SetTimer(hwnd, 1, 150, None);
         std::thread::spawn(move || {
-            let result = (|| -> Res<Outcome> {
+            let result = (|| -> Res<Status> {
                 let manager = platform::Exe::open(path.clone())?;
-                core::run(
+                let out = core::run(
                     &manager,
                     &platform::root()?,
                     &path.to_string_lossy(),
@@ -583,9 +590,19 @@ Mode::Turbo=>"Пробный лимит 90 FPS с исходным разреш�
                     |s| {
                         let _ = tx.send(Status::Progress(s.to_owned()));
                     },
-                )
+                )?;
+                if action == Action::Focus && out.game_ready {
+                    let _ = tx.send(Status::Progress(
+                        "Проверяю процесс игры и приоритет MuMu…".into(),
+                    ));
+                    let guard = platform::focus(manager)
+                        .map_err(|e| format!("Игра запущена без фокуса. {e}"))?;
+                    Ok(Status::Focused(guard, out.message))
+                } else {
+                    Ok(Status::Done(Ok(out)))
+                }
             })();
-            let _ = tx.send(Status::Done(result));
+            let _ = tx.send(result.unwrap_or_else(|e| Status::Done(Err(e))));
         });
     }
     unsafe fn tick(&self, hwnd: HWND) {
@@ -601,16 +618,19 @@ Mode::Turbo=>"Пробный лимит 90 FPS с исходным разреш�
                     KillTimer(hwnd, 1);
                     self.rx.replace(None);
                     match done {
-                        Ok(Status::Focused(Ok(guard))) => {
+                        Ok(Status::Focused(guard, summary)) => {
                             self.focus.replace(Some(guard));
+                            let btn = GetDlgItem(hwnd, 108);
+                            SetWindowTextW(btn, wide("Снять фокус").as_ptr());
+                            InvalidateRect(btn, null(), 0);
                             offer_close(hwnd);
-                            self.note(hwnd,"Фокус включён · приоритет MuMu выше обычного. Сверните RuiLaunch. Для отмены нажмите «Снять».".into(),MINT);
-                            InvalidateRect(GetDlgItem(hwnd, 108), null(), 0);
+                            self.note(hwnd,format!("Фокус включён · {summary}\nЧерез 6 с окно свернётся. Для отмены нажмите «Снять фокус»."),MINT);
+                            SetTimer(hwnd, 3, 2000, None);
+                            SetTimer(hwnd, 4, 6000, None);
                         }
-                        Ok(Status::Focused(Err(e))) => self.note(hwnd, e, RED),
                         Ok(Status::Done(Ok(out))) => {
                             let mut message = out.message;
-                            if out.auto_exit && self.focus.borrow().is_none() {
+                            if out.game_ready && self.focus.borrow().is_none() {
                                 message.push_str("  Игра запущена. Лаунчер закроется через 6 с.");
                                 SetTimer(hwnd, 2, 6000, None);
                             }
@@ -634,9 +654,25 @@ Mode::Turbo=>"Пробный лимит 90 FPS с исходным разреш�
                     self.click(hwnd, (w & 65535) as i32)
                 }
             }
+            WM_TIMER if w == 3 => {
+                let lost = self
+                    .focus
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|f| !f.active(self.rx.borrow().is_none()));
+                if lost {
+                    self.stop_focus(hwnd, false);
+                }
+            }
+            WM_TIMER if w == 4 => {
+                KillTimer(hwnd, 4);
+                if self.focus.borrow().is_some() && self.rx.borrow().is_none() {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                }
+            }
             WM_TIMER if w == 2 => {
                 KillTimer(hwnd, 2);
-                if self.rx.borrow().is_none() {
+                if self.rx.borrow().is_none() && self.focus.borrow().is_none() {
                     DestroyWindow(hwnd);
                 }
             }
@@ -732,7 +768,7 @@ pub fn show() {
         let vm = platform::find();
         let found = vm.is_some();
         let msg = if found {
-            "MuMu найден. Для первой автонастройки закройте эмулятор. Прежние значения сохранятся."
+            "«Игра + фокус» повышает приоритет MuMu. Для смены профиля закройте эмулятор перед запуском."
         } else {
             "Выберите MuMuManager.exe из папки установленного MuMuPlayer. Обычно он лежит в nx_main или shell."
         };

@@ -37,6 +37,10 @@ try {
   if (!(Test-Path $diag)) { throw 'No monitor output' }
   $rows=@(Import-Csv $diag)
   if ($rows.Count -ne 30 -or $rows[-1].second -ne '30' -or [int]$rows[-1].available_mb -lt 1) {throw 'Invalid monitor readings'}
+  foreach ($column in 'mumu_cpu_percent','mumu_working_set_mb','mumu_busiest_gpu_engine_percent','mumu_above_normal') {
+    if ($column -notin $rows[0].PSObject.Properties.Name) { throw "Missing $column" }
+    if (@($rows | Where-Object { ![string]::IsNullOrEmpty($_.$column) }).Count) { throw "Spurious $column without MuMu" }
+  }
   if (!$p.Responding) { throw 'Window froze' }
   $logical = @($rows | Where-Object { $_.max_logical_cpu_percent -match '^([0-9]{1,2}|100)$' -and $_.logical_cpu_id -match '^[0-9]+$' })
   if ($logical.Count -lt 1) {throw 'No logical CPU data'}

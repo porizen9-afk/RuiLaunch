@@ -386,6 +386,7 @@ pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Game,
+    Focus,
     Market,
     Restore,
     Plain,
@@ -393,18 +394,27 @@ pub enum Action {
 #[derive(Debug)]
 pub struct Outcome {
     pub message: String,
-    pub auto_exit: bool,
+    pub game_ready: bool,
 }
 impl Outcome {
     fn note(message: String) -> Self {
         Self {
             message,
-            auto_exit: false,
+            game_ready: false,
         }
     }
 }
 fn app(m: &impl Manager, pkg: &str, cmd: &str) -> Res<Value> {
     m.call(&["control", "-v", "0", "app", cmd, "-pkg", pkg])
+}
+pub fn vm_pid(v: &Value) -> Option<u32> {
+    if field(v, "index").is_some_and(|n| n != "0") || flag(v, "is_process_started") != Some(true) {
+        return None;
+    }
+    field(v, "headless_pid")?
+        .parse()
+        .ok()
+        .filter(|pid| *pid > 0)
 }
 pub fn game_pid(m: &impl Manager) -> Res<u32> {
     let v = info(m)?;
@@ -414,10 +424,7 @@ pub fn game_pid(m: &impl Manager) -> Res<u32> {
     {
         return Err("Откройте Black Russia в MuMu № 0 и повторите.".into());
     }
-    field(&v, "headless_pid")
-        .and_then(|v| v.parse().ok())
-        .filter(|p| *p > 0)
-        .ok_or_else(|| "MuMu не сообщил PID виртуальной машины.".into())
+    vm_pid(&v).ok_or_else(|| "MuMu не сообщил PID виртуальной машины.".into())
 }
 pub fn run(
     m: &impl Manager,
@@ -441,7 +448,8 @@ pub fn run(
         return restore(m, &store).map(Outcome::note);
     }
     let running = flag(&v, "is_process_started") == Some(true);
-    let mut summary = if action == Action::Game && !running {
+    let optimize_launch = matches!(action, Action::Game | Action::Focus) && !running;
+    let mut summary = if optimize_launch {
         progress("Сохраняю профиль, применяю и проверяю параметры…");
         let s = optimize(m, p, &store)?;
         progress(&format!("Проверено · {s}"));
@@ -479,7 +487,7 @@ pub fn run(
                     return Err("MuMu сообщил об ошибке запуска. Проверьте его окно.".into());
                 }
                 if flag(&status, "is_android_started") == Some(true) {
-                    if action == Action::Game && !running {
+                    if optimize_launch {
                         if let Some(pid) =
                             field(&status, "headless_pid").and_then(|v| v.parse::<u32>().ok())
                         {
@@ -495,6 +503,13 @@ pub fn run(
     }
     progress(&format!("Android готов. Открываю {label}…"));
     let state = app(m, pkg, "info").ok().and_then(|v| field(&v, "state"));
+    // Never relaunch the activity just to change the VM's Windows priority.
+    if action == Action::Focus && state.as_deref() == Some("running") {
+        return Ok(Outcome {
+            message: "Black Russia уже запущена.".into(),
+            game_ready: true,
+        });
+    }
     if state.as_deref() == Some("not_installed") {
         if pkg == PLAY {
             return Err("В этом экземпляре MuMu нет Google Play.".into());
@@ -515,7 +530,7 @@ pub fn run(
             Some("running") => {
                 return Ok(Outcome {
                     message: format!("{label} · {summary}"),
-                    auto_exit: pkg == BLACK,
+                    game_ready: pkg == BLACK,
                 })
             }
             Some("not_installed") => {

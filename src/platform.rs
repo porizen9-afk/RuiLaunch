@@ -1,3 +1,4 @@
+mod metrics;
 use crate::core::{parse, plan, Manager, Mode, Profile, Res};
 use serde_json::Value;
 use std::{
@@ -371,7 +372,24 @@ fn sample_game(manager: Option<PathBuf>) -> crate::frames::Frames {
             frames.reason = "Нет ответа ADB";
             continue;
         };
-        frames.reason = "Слой игры не найден";
+        let lower = list.to_ascii_lowercase();
+        frames.reason = if [
+            "permission denied",
+            "permission denial",
+            "unauthorized",
+            "device offline",
+            "adb disabled",
+            "not allowed",
+        ]
+        .iter()
+        .any(|e| lower.contains(e))
+        {
+            "Android не дал доступ"
+        } else if lower.contains(crate::core::BLACK) {
+            "Нет игровой поверхности"
+        } else {
+            "Слой игры не найден"
+        };
         if let Some(name) = crate::frames::layer(&list) {
             surface = Some(name.to_owned());
             break;
@@ -383,7 +401,10 @@ fn sample_game(manager: Option<PathBuf>) -> crate::frames::Frames {
     let start = Instant::now();
     for offset in [0_u32, 5, 10, 15, 20, 25] {
         thread::sleep(Duration::from_secs(offset.into()).saturating_sub(start.elapsed()));
-        let Some(data) = adb(&command) else { break };
+        let Some(data) = adb(&command) else {
+            frames.reason = "ADB не ответил";
+            break;
+        };
         frames.record(offset, &data);
     }
     frames
@@ -403,6 +424,7 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             (GetSystemTimes(&mut i, &mut k, &mut u) != 0).then(|| (val(i), val(k) + val(u)))
         }
     }
+    let mut vm = selected.as_deref().and_then(metrics::Vm::detect);
     let mut min_avail = u64::MAX;
     let mut cpu_peak = 0.;
     let mut cpu_sum = 0.;
@@ -420,6 +442,9 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
                 0,
                 &mut counter,
             );
+            if let Some(machine) = &mut vm {
+                machine.add_gpu(q);
+            }
             for i in 0..thread::available_parallelism()
                 .map_or(1, |v| v.get())
                 .min(64)
@@ -435,8 +460,11 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
     }
     let android = thread::spawn(move || sample_game(selected));
     let mut prev = times();
+    if let Some(machine) = &mut vm {
+        machine.sample(prev.map(|t| t.1), false);
+    }
     let mut rows = vec![
-        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id".to_string(),
+        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal".to_string(),
     ];
     for n in 1..=30 {
         progress(&format!(
@@ -456,6 +484,7 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
             Some(pct.round() as u32)
         });
         prev = next;
+        let mut gpu_ready = false;
         let mut busiest = None::<(u32, usize)>;
         let mut busy = None;
         let mut free = None;
@@ -476,6 +505,7 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
                 working = pm.WorkingSetSize / 1024
             }
             if q != 0 && PdhCollectQueryData(q) == 0 {
+                gpu_ready = true;
                 let read_value = |handle| {
                     let mut value: PDH_FMT_COUNTERVALUE = zeroed();
                     if handle == 0
@@ -506,13 +536,24 @@ pub fn probe(selected: Option<PathBuf>, progress: impl Fn(&str)) -> Res<String> 
                 }
             }
         }
+        let sample = vm
+            .as_mut()
+            .map(|m| m.sample(next.map(|t| t.1), gpu_ready))
+            .unwrap_or_default();
         rows.push(format!(
-            "{n},{},{},{},{working},{},{}",
+            "{n},{},{},{},{working},{},{},{},{},{},{}",
             cpu.map(|v| v.to_string()).unwrap_or_default(),
             free.map(|v| v.to_string()).unwrap_or_default(),
             busy.map(|v| v.to_string()).unwrap_or_default(),
             busiest.map(|v| v.0.to_string()).unwrap_or_default(),
-            busiest.map(|v| v.1.to_string()).unwrap_or_default()
+            busiest.map(|v| v.1.to_string()).unwrap_or_default(),
+            sample.cpu.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            sample.mb.map(|v| v.to_string()).unwrap_or_default(),
+            sample.gpu.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            sample
+                .boosted
+                .map(|v| u8::from(v).to_string())
+                .unwrap_or_default()
         ));
     }
     if q != 0 {
@@ -657,21 +698,84 @@ unsafe fn check_vm(h: HANDLE, manager: &Path) -> Option<()> {
 use windows_sys::Win32::System::Threading::{
     GetPriorityClass, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
 };
-pub struct Focus(isize);
-impl Drop for Focus {
-    fn drop(&mut self) {
+// Keep the verified process handle, never reopen a reused PID to restore priority.
+struct Priority(isize);
+impl Priority {
+    fn active(&self) -> bool {
         unsafe {
             let h = self.0 as HANDLE;
-            if GetPriorityClass(h) == ABOVE_NORMAL_PRIORITY_CLASS {
-                SetPriorityClass(h, NORMAL_PRIORITY_CLASS);
-            }
-            CloseHandle(h);
+            let mut code = 0;
+            windows_sys::Win32::System::Threading::GetExitCodeProcess(h, &mut code) != 0
+                && code == STILL_ACTIVE as u32
+                && GetPriorityClass(h) == ABOVE_NORMAL_PRIORITY_CLASS
+        }
+    }
+    fn restore(&self) -> bool {
+        if !self.active() {
+            return true;
+        }
+        unsafe { SetPriorityClass(self.0 as HANDLE, NORMAL_PRIORITY_CLASS) != 0 && !self.active() }
+    }
+}
+impl Drop for Priority {
+    fn drop(&mut self) {
+        self.restore();
+        unsafe {
+            CloseHandle(self.0 as HANDLE);
         }
     }
 }
-pub fn focus(path: PathBuf) -> Res<Focus> {
+pub struct Focus {
+    priority: Priority,
+    path: PathBuf,
+    pid: u32,
+    checked: Instant,
+    check: Option<std::sync::mpsc::Receiver<bool>>,
+    missed: bool,
+}
+impl Focus {
+    pub fn restore(&self) -> bool {
+        self.priority.restore()
+    }
+
+    // A cheap local handle check detects VM shutdown. Check for an Android
+    // app exit less often, off the UI thread, tolerating one missed reply.
+    pub fn active(&mut self, allow_query: bool) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        if !self.priority.active() {
+            return false;
+        }
+        if let Some(rx) = &self.check {
+            let present = match rx.try_recv() {
+                Ok(b) => b,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => false,
+            };
+            self.check = None;
+            if !present && self.missed {
+                return false;
+            }
+            self.missed = !present;
+            self.checked = Instant::now();
+        }
+        let wait = if self.missed { 5 } else { 30 };
+        if allow_query && self.checked.elapsed() >= Duration::from_secs(wait) {
+            let path = self.path.clone();
+            let pid = self.pid;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.check = Some(rx);
+            thread::spawn(move || {
+                let ok = named(&path)
+                    && is_netease(&path)
+                    && crate::core::game_pid(&Exe(path)).ok() == Some(pid);
+                let _ = tx.send(ok);
+            });
+        }
+        true
+    }
+}
+pub fn focus(m: Exe) -> Res<Focus> {
     use windows_sys::Win32::System::Threading::*;
-    let m = Exe::open(path)?;
     let pid = crate::core::game_pid(&m)?;
     unsafe {
         let h = OpenProcess(
@@ -693,7 +797,18 @@ pub fn focus(path: PathBuf) -> Res<Focus> {
                     .into(),
             );
         }
-        Ok(Focus(h as isize))
+        let priority = Priority(h as isize);
+        if !priority.active() {
+            return Err("MuMu не подтвердил приоритет.".into());
+        }
+        Ok(Focus {
+            priority,
+            path: m.0,
+            pid,
+            checked: Instant::now(),
+            check: None,
+            missed: false,
+        })
     }
 }
 
@@ -713,10 +828,26 @@ fn focus_restores_child_priority() {
             0,
             child.id(),
         );
-        let guard = Focus(handle as isize);
+        let guard = Priority(handle as isize);
         let set = SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS);
         let changed = GetPriorityClass(handle);
-        drop(guard);
+        let mut focus = Focus {
+            priority: guard,
+            path: PathBuf::new(),
+            pid: child.id(),
+            checked: Instant::now(),
+            check: None,
+            missed: false,
+        };
+        // A single missed query shouldn't cancel focus. After recovery,
+        // two successive failures should cancel and restore priority.
+        for (ok, active) in [(false, true), (true, true), (false, true), (false, false)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(ok).unwrap();
+            focus.check = Some(rx);
+            assert_eq!(focus.active(false), active);
+        }
+        drop(focus);
         use std::os::windows::io::AsRawHandle;
         (set, changed, GetPriorityClass(child.as_raw_handle()))
     };
