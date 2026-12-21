@@ -24,7 +24,7 @@ try {
   } while ($p.MainWindowHandle -eq 0 -and (Get-Date) -lt $until)
   $hwnd = $p.MainWindowHandle
   if (!$hwnd -or $p.MainWindowTitle -notmatch 'RuiLaunch' -or !$p.Responding) { throw 'No responsive launcher' }
-  101..111 | ForEach-Object {
+  101..112 | ForEach-Object {
     if ([WindowCheck]::GetDlgItem($hwnd,$_) -eq [IntPtr]::Zero) { throw "Missing control $_" }
   }
   $title=$p.MainWindowTitle
@@ -32,6 +32,7 @@ try {
   $again=Start-Process -FilePath $exe -PassThru
   if (!$again.WaitForExit(8000)) { $again.Kill(); throw 'Duplicate window' }
   if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]109,[IntPtr]::Zero)) { throw "Cannot choose instance" }
+  1..4 | ForEach-Object { if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]112,[IntPtr]::Zero)) { throw "Cannot choose renderer" } }
   1..4 | ForEach-Object { if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]107,[IntPtr]::Zero)) { throw "Cannot choose profile" } }
   if (![WindowCheck]::PostMessageW($hwnd,273,[UIntPtr]106,[IntPtr]::Zero)) { throw 'Diagnostics dispatch failed' }
   $limit = (Get-Date).AddSeconds(65)
@@ -49,14 +50,14 @@ try {
   if ($rows.Count -ne 30 -or $rows[-1].second -ne '30' -or [int]$rows[-1].available_mb -lt 1) {throw 'Invalid monitor readings'}
   if ($rows[0].mumu_instance -ne '1' -or 'windows_ac_best' -notin $rows[0].PSObject.Properties.Name) { throw 'Incorrect instance or missing AC diagnostics' }
   if ($rows[0].target_fps -ne '90' -or $rows[0].focus_at_start -ne '0' -or $rows[0].mumu_vm_status -ne 'no_manager') {throw 'Expected inactive Focus and selected 90 FPS without process readings'}
-  foreach ($column in 'mumu_vsync','mumu_fps_cap','mumu_dynamic_fps','mumu_cpu_percent','mumu_working_set_mb','mumu_busiest_gpu_engine_percent','mumu_above_normal') {
+  foreach ($column in 'mumu_renderer','mumu_vsync','mumu_fps_cap','mumu_dynamic_fps','mumu_cpu_percent','mumu_working_set_mb','mumu_busiest_gpu_engine_percent','mumu_above_normal') {
     if ($column -notin $rows[0].PSObject.Properties.Name) { throw "Missing $column" }
     if (@($rows | Where-Object { ![string]::IsNullOrEmpty($_.$column) }).Count) { throw "Spurious $column without MuMu" }
   }
   if (!$p.Responding) { throw 'Window froze' }
   $logical = @($rows | Where-Object { $_.max_logical_cpu_percent -match '^([0-9]{1,2}|100)$' -and $_.logical_cpu_id -match '^[0-9]+$' })
   if ($logical.Count -lt 1) {throw 'No logical CPU data'}
-  $summary = [ordered]@{title=$title;windows=$true;controls=11;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
+  $summary = [ordered]@{title=$title;windows=$true;controls=12;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
   $summary | ConvertTo-Json | Tee-Object -FilePath (Join-Path $report.FullName 'result.json')
 } finally {
   if (!$p.HasExited) {

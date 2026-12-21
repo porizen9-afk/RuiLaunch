@@ -21,11 +21,17 @@ const H: &str = "resolution_height.custom";
 const DPI: &str = "resolution_dpi.custom";
 const DYNAMIC: &str = "dynamic_adjust_frame_rate";
 const SYNC: &str = "vertical_sync";
-const KEYS: [&str; 10] = [FPS, CPU, RAM, PERF, W, H, DPI, MODE, DYNAMIC, SYNC];
+const RENDER: &str = "renderer_mode";
+mod graphics;
+pub mod pace;
+pub use graphics::{renderer, Graphics};
+const KEYS: [&str; 11] = [FPS, CPU, RAM, PERF, W, H, DPI, MODE, DYNAMIC, SYNC, RENDER];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Profile {
     pub on_ac: bool,
+    pub hz: u32,
+    pub graphics: Graphics,
     pub vsync: Option<bool>,
     pub fps: u32,
     pub cores: u32,
@@ -84,6 +90,8 @@ pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Prof
     };
     Profile {
         on_ac: !battery,
+        hz,
+        graphics: Graphics::Keep,
         vsync: match (battery, mode, hz) {
             (false, Mode::Auto, 59 | 60) => Some(true),
             (false, Mode::Native | Mode::Turbo, _) => Some(false),
@@ -208,6 +216,9 @@ pub fn parse(raw: &[u8], instance: Instance) -> Res<Value> {
     Ok(v.clone())
 }
 fn sane(k: &str, s: &str) -> bool {
+    if k == RENDER {
+        return graphics::valid(s);
+    }
     if matches!(k, DYNAMIC | SYNC) {
         return matches!(s, "true" | "false" | "1" | "0");
     }
@@ -325,7 +336,7 @@ impl Store {
             let mut original = snapshot(&self.file, &self.identity)?;
             // Extend old backups only with previously untouched switches.
             let count = original.len();
-            for key in [DYNAMIC, SYNC] {
+            for key in [DYNAMIC, SYNC, RENDER] {
                 if let Some(value) = old.get(key) {
                     original
                         .entry(key.to_string())
@@ -404,12 +415,33 @@ pub fn restore(m: &impl Manager, b: &Store) -> Res<String> {
     fs::remove_file(&b.file).map_err(|_| "Параметры возвращены, но копия осталась на диске.")?;
     Ok("Исходные настройки MuMu восстановлены и проверены.".into())
 }
-pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
-    let old = read(m)?;
-    let saved = b.preserve(&old)?;
+#[cfg(test)]
+fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
+    apply_profile(m, p, b, read(m)?)
+}
+fn apply_profile(m: &impl Manager, p: Profile, b: &Store, old: Values) -> Res<String> {
+    let prior = if p.graphics != Graphics::Keep && b.file.exists() {
+        snapshot(&b.file, &b.identity)?
+    } else {
+        Values::new()
+    };
+    let selected = p.graphics.select(m, old.get(RENDER), prior.get(RENDER))?;
+    // Don't claim ownership of a user's renderer until they request a change.
+    let mut backup = old.clone();
+    if selected.is_none() {
+        backup.remove(RENDER);
+    }
+    let saved = b.preserve(&backup)?;
     let mut goal = Values::new();
     let mut active = vec![format!("{} FPS", p.fps)];
     goal.insert(FPS.to_string(), p.fps.to_string());
+    if let Some(choice) = selected {
+        if !saved.contains_key(RENDER) {
+            return Err("Нет резервной копии графики.".into());
+        }
+        active.push(format!("графика {choice}"));
+        goal.insert(RENDER.into(), choice);
+    }
     let adjustable = |keys: &[&str]| {
         keys.iter()
             .all(|k| old.contains_key(*k) && saved.contains_key(*k))
@@ -478,8 +510,13 @@ pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
         return Ok(descriptions.join(" · "));
     }
     // update() verified rollback. Some releases only support a subset.
-    if all.len() == 1 || !update(m, &read(m)?, &goal)? {
-        return Err("Этот MuMu не поддержал лимит кадров. Прежний лимит сохранён.".into());
+    if all.len() == goal.len() || !update(m, &read(m)?, &goal)? {
+        return Err(if goal.contains_key(RENDER) {
+            "MuMu отклонил графику или FPS. Возвращены прежние значения. Выберите «Как в MuMu»."
+        } else {
+            "Этот MuMu не поддержал лимит кадров. Прежний лимит сохранён."
+        }
+        .into());
     }
     let mut before = goal;
     for (group, description) in groups {
@@ -661,18 +698,44 @@ fn app_state(m: &impl Manager, pkg: &str) -> Option<String> {
 pub fn game_running(m: &impl Manager) -> bool {
     app_state(m, &m.game()).as_deref() == Some("running")
 }
+#[derive(Copy, Clone, Default, PartialEq, Debug)]
+pub struct Session {
+    pub vm: Option<u32>,
+    pub player: Option<(u32, usize)>,
+}
+fn session_ids(v: &Value, instance: Instance) -> Session {
+    if flag(v, "is_process_started") != Some(true)
+        || field(v, "index").is_some_and(|x| x != instance.id())
+    {
+        return Session::default();
+    }
+    let vm = vm_pid(v, instance);
+    // MuMuManager returns a decimal shell PID and hexadecimal HWND.
+    let player = (|| {
+        let pid = field(v, "pid")?.parse::<u32>().ok()?;
+        let raw = field(v, "main_wnd")?;
+        let hwnd = usize::from_str_radix(raw.trim_start_matches("0x"), 16).ok()?;
+        (hwnd > 0 && pid > 0 && Some(pid) != vm).then_some((pid, hwnd))
+    })();
+    Session { vm, player }
+}
 pub fn game_session(m: &impl Manager) -> Res<Option<u32>> {
+    session(m).map(|s| s.vm)
+}
+pub fn session(m: &impl Manager) -> Res<Session> {
     if !game_running(m) {
         return Err("MuMu не подтвердил запуск Black Russia.".into());
     }
     // Power mode only needs a confirmed running game. Never modify a Windows
     // process without its separate PID, identity, path and signature checks.
-    let Ok(v) = info(m) else { return Ok(None) };
+    let Ok(v) = info(m) else {
+        return Ok(Session::default());
+    };
     if flag(&v, "is_process_started") != Some(true) || flag(&v, "is_android_started") == Some(false)
     {
         return Err("Android ещё не запущен.".into());
     }
-    Ok(vm_pid(&v, m.instance()))
+    Ok(session_ids(&v, m.instance()))
 }
 pub fn run(
     m: &impl Manager,
@@ -694,13 +757,32 @@ pub fn run(
         ),
     };
     if action == Action::Restore {
-        return restore(m, &store).map(Outcome::note);
+        let message = restore(m, &store)?;
+        pace::clear(root, m.instance());
+        return Ok(Outcome::note(message));
     }
     let running = flag(&v, "is_process_started") == Some(true);
     let optimize_launch = matches!(action, Action::Game | Action::Focus) && !running;
+    if running && matches!(action, Action::Game | Action::Focus) && p.graphics != Graphics::Keep {
+        return Err(
+            "Для смены графики закройте MuMu. Для игры без смены выберите «Как в MuMu».".into(),
+        );
+    }
     let mut summary = if optimize_launch {
         progress("Сохраняю профиль, применяю и проверяю параметры…");
-        let s = optimize(m, p, &store)?;
+        let mut selected = p;
+        let current = read(m)?;
+        let learned =
+            action == Action::Focus && pace::prefer_unsynced(root, path, m, p, &store, &current);
+        if learned {
+            selected.vsync = Some(false);
+        }
+        let mut s = apply_profile(m, selected, &store, current)?;
+        if learned
+            && read(m).is_ok_and(|v| matches!(v.get(SYNC).map(String::as_str), Some("0" | "false")))
+        {
+            s.insert_str(0, "По замерам без VSync · ");
+        }
         progress(&format!("Проверено · {s}"));
         s
     } else if running && action == Action::Game {
@@ -733,13 +815,19 @@ pub fn run(
                     "Android ещё не готов. Дождитесь рабочего стола MuMu и повторите.".into(),
                 );
             }
-            sleep(Duration::from_millis(1800));
+            sleep(Duration::from_millis(
+                if start.elapsed() < Duration::from_secs(2) {
+                    650
+                } else {
+                    1800
+                },
+            ));
             if let Ok(status) = info(m) {
                 if field(&status, "launch_err_code").is_some_and(|s| s != "0") {
                     return Err("MuMu сообщил об ошибке запуска. Проверьте его окно.".into());
                 }
                 if flag(&status, "is_android_started") == Some(true) {
-                    if optimize_launch {
+                    if optimize_launch && action == Action::Game {
                         if let Some(pid) =
                             field(&status, "headless_pid").and_then(|v| v.parse::<u32>().ok())
                         {
@@ -794,8 +882,8 @@ pub fn run(
         });
     }
     app(m, pkg, "launch")?;
-    for _ in 0..6 {
-        sleep(Duration::from_millis(1100));
+    for delay in [350, 750, 1100, 1100, 1100, 1100, 1100] {
+        sleep(Duration::from_millis(delay));
         if app_state(m, pkg).as_deref() == Some("running") {
             return Ok(Outcome {
                 message: format!("{label} · {summary}"),

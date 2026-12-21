@@ -43,11 +43,15 @@ impl Manager for Vm {
                 json!({"index":self.instance.id(),"is_process_started":self.online.get(),"is_android_started":self.online.get(),"headless_pid":self.pid,"created_timestamp":37})
             }
             ["setting", _, _, "-aw"] => self.cfg.borrow().clone(),
+            ["setting", _, _, "-k", RENDER, "-i"] => self.cfg.borrow()["meta"].clone(),
             ["setting", _, _, kv @ ..] => {
                 assert!(!self.online.get());
                 for pair in kv.chunks(4) {
                     assert_eq!((pair[0], pair[2]), ("-k", "-val"));
                     assert!(KEYS.contains(&pair[1]));
+                    if pair[1] == RENDER && pair[3] == "vk" && self.bad_mode.get() {
+                        return Err("rejected".into());
+                    }
                     if pair[1] == MODE && pair[3] == "custom" && self.bad_mode.get() {
                         return Err("partial".into());
                     }
@@ -551,4 +555,172 @@ fn alternative_apk_requires_confirmation_and_unique_name() {
     );
     v.apps.borrow_mut()["active"] = json!({"packageName":"net.example.br/.Activity"});
     assert_eq!(active_game(&v.apps.borrow()), Some("net.example.br"));
+}
+#[test]
+fn only_distinct_window_and_vm_ids_in_selected_instance() {
+    let mut v = json!({"index":"0","is_process_started":true,"pid":123,"headless_pid":567,"main_wnd":"00840F4E"});
+    let ids = session_ids(&v, Instance::Main);
+    assert_eq!(
+        ids,
+        Session {
+            vm: Some(567),
+            player: Some((123, 0x840F4E))
+        }
+    );
+    assert_eq!(session_ids(&v, Instance::Second), Session::default());
+    v["pid"] = json!(567);
+    assert_eq!(session_ids(&v, Instance::Main).player, None);
+    v["pid"] = json!(123);
+    for name in ["", "0", "not_a_window", "-1"] {
+        v["main_wnd"] = json!(name);
+        assert_eq!(session_ids(&v, Instance::Main).player, None);
+    }
+    v["is_process_started"] = json!(false);
+    assert_eq!(session_ids(&v, Instance::Main), Session::default());
+}
+#[test]
+fn graphics_is_optional_and_upgrades_an_old_backup() {
+    let v = vm();
+    let d = folder("graphics");
+    let store = Store {
+        file: d.0.join("original.json"),
+        identity: "m".into(),
+    };
+    let mut p = plan(6, 7600, false, 60, Mode::Auto);
+    v.cfg.borrow_mut()[RENDER] = json!("dx11");
+    let original = read(&v).unwrap();
+    optimize(&v, p, &store).unwrap();
+    assert!(!snapshot(&store.file, "m").unwrap().contains_key(RENDER));
+    assert!(!v.calls.borrow().iter().any(|a| a.contains(RENDER)));
+    p.graphics = Graphics::Vulkan;
+    v.calls.borrow_mut().clear();
+    assert!(optimize(&v, p, &store).is_err());
+    assert!(v.calls.borrow().iter().all(|c| !c.contains("-val")));
+    v.cfg.borrow_mut()["meta"] = json!({"renderer_mode":{"values":["vk","dx11"]}});
+    optimize(&v, p, &store).unwrap();
+    assert_eq!(read(&v).unwrap()[RENDER], "vk");
+    assert_eq!(read(&v).unwrap()[W], original[W]);
+    assert_eq!(snapshot(&store.file, "m").unwrap()[RENDER], "dx11");
+    p.graphics = Graphics::Keep;
+    optimize(&v, p, &store).unwrap();
+    assert_eq!(read(&v).unwrap()[RENDER], "vk");
+    p.graphics = Graphics::Saved;
+    optimize(&v, p, &store).unwrap();
+    assert_eq!(read(&v).unwrap()[RENDER], "dx11");
+    p.graphics = Graphics::Vulkan;
+    optimize(&v, p, &store).unwrap();
+    restore(&v, &store).unwrap();
+    assert_eq!(read(&v).unwrap(), original);
+}
+#[test]
+fn rejected_graphics_rolls_back_all_changes() {
+    let v = vm();
+    let d = folder("reject_vk");
+    v.cfg.borrow_mut()[RENDER] = json!("dx");
+    v.cfg.borrow_mut()["meta"] = json!({"options":["vk","dx"]});
+    v.bad_mode.set(true);
+    let mut p = plan(6, 7600, false, 60, Mode::Auto);
+    p.graphics = Graphics::Vulkan;
+    let original = read(&v).unwrap();
+    assert!(run(&v, &d.0, "manager.exe", p, Action::Focus, |_| {}).is_err());
+    assert_eq!(read(&v).unwrap(), original);
+    assert!(!v.online.get());
+}
+#[test]
+fn no_graphics_write_or_relaunch_on_live_vm() {
+    let v = vm();
+    v.online.set(true);
+    let d = folder("live_graphics");
+    let mut p = plan(6, 7600, false, 60, Mode::Auto);
+    p.graphics = Graphics::DirectX;
+    assert!(run(&v, &d.0, "manager.exe", p, Action::Game, |_| {}).is_err());
+    assert_eq!(v.calls.borrow().as_slice(), ["info -v 0"]);
+}
+#[test]
+fn learns_only_with_matching_measurements_and_restores() {
+    let v = vm();
+    let d = folder("vsync-compare");
+    v.cfg.borrow_mut()[RENDER] = json!("vk");
+    v.cfg.borrow_mut()[DYNAMIC] = json!("true");
+    v.cfg.borrow_mut()[SYNC] = json!("1");
+    let game = BLACK;
+    let instance = Instance::Main;
+    let store = Store {
+        file: d.0.join("original.json"),
+        identity: "manager.exe|0|37".into(),
+    };
+    let p = plan(6, 7600, false, 60, Mode::Auto);
+    let measure = |synchronized: bool| {
+        let mut frames = crate::frames::Frames::default();
+        for sec in [0u32, 5, 10, 15, 20, 25] {
+            let mut raw = String::from("16666667\n");
+            let mut t = (sec as u64 + 1) * 1_000_000_000;
+            for i in 0..100 {
+                t += if synchronized && i % 5 == 1 {
+                    33_333_334
+                } else {
+                    16_666_667
+                };
+                raw.push_str(&format!("1 {t} 1\n"));
+            }
+            frames.record(sec, &raw);
+        }
+        let trial = pace::Trial::from_settings(
+            &v.cfg.borrow(),
+            Path::new("manager.exe"),
+            instance,
+            game,
+            60,
+        )
+        .unwrap();
+        trial.save(&d.0, &frames).unwrap()
+    };
+    optimize(&v, p, &store).unwrap();
+    assert_eq!(renderer(&v.cfg.borrow()).as_deref(), Some("vk"));
+    assert!(measure(true).contains("повторите"));
+    assert!(!pace::prefer_unsynced(
+        &d.0,
+        "manager.exe",
+        &v,
+        p,
+        &store,
+        &read(&v).unwrap()
+    ));
+    optimize(&v, plan(6, 7600, false, 60, Mode::Native), &store).unwrap();
+    assert!(measure(false).contains("выберет"));
+    assert!(pace::prefer_unsynced(
+        &d.0,
+        "manager.exe",
+        &v,
+        p,
+        &store,
+        &read(&v).unwrap()
+    ));
+    assert!(!pace::prefer_unsynced(
+        &d.0,
+        "other.exe",
+        &v,
+        p,
+        &store,
+        &read(&v).unwrap()
+    ));
+    v.cfg.borrow_mut()[RENDER] = json!("dx11");
+    assert!(!pace::prefer_unsynced(
+        &d.0,
+        "manager.exe",
+        &v,
+        p,
+        &store,
+        &read(&v).unwrap()
+    ));
+    v.cfg.borrow_mut()[RENDER] = json!("vk");
+    v.cfg.borrow_mut()[SYNC] = json!("1");
+    v.start.set(true);
+    let o = run(&v, &d.0, "manager.exe", p, Action::Focus, |_| {}).unwrap();
+    assert!(o.game_ready);
+    assert_eq!(read(&v).unwrap()[SYNC], "0");
+    v.online.set(false);
+    run(&v, &d.0, "manager.exe", p, Action::Restore, |_| {}).unwrap();
+    assert_eq!(read(&v).unwrap()[SYNC], "1");
+    assert!(!d.0.join("pace-0.json").exists());
 }

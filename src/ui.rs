@@ -1,5 +1,5 @@
 use crate::{
-    core::{self, Action, Instance, Mode, Outcome, Res},
+    core::{self, Action, Graphics, Instance, Mode, Outcome, Res},
     platform::{self, wide, System},
 };
 use std::{
@@ -28,7 +28,8 @@ const RED: u32 = 0xff5948;
 const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
-const IDS: [(i32, &str, i32, i32, i32, i32); 11] = [
+const IDS: [(i32, &str, i32, i32, i32, i32); 12] = [
+    (112, "Графика", 206, 265, 146, 76),
     (111, "Отчёты", 574, 10, 100, 36),
     (108, "Игра + фокус", 26, 411, 338, 54),
     (102, "Google Play", 554, 411, 120, 54),
@@ -51,6 +52,7 @@ struct App {
     instance: Cell<Instance>,
     focus: RefCell<Option<platform::Focus>>,
     mode: Cell<Mode>,
+    graphics: Cell<Graphics>,
     dpi: i32,
     vm: RefCell<Option<PathBuf>>,
     system: RefCell<System>,
@@ -357,23 +359,23 @@ impl Canvas {
         );
         for (x, w, t, v) in [
             (
-                206,
-                211,
+                362,
+                145,
                 "Разрешение",
                 p.resolution
                     .map(|(w, h, _)| format!("{w} × {h}"))
                     .unwrap_or_else(|| "Исходное".into()),
             ),
             (
-                427,
-                247,
+                517,
+                157,
                 "Ресурсы MuMu",
-                format!("{} ядра  ·  {} ГБ", p.cores, p.gb),
+                format!("{} ядра · {} ГБ", p.cores, p.gb),
             ),
         ] {
             self.panel(x, 265, w, 76, 10, PANEL);
             self.text(t, x + 16, 273, w - 24, 22, 14, 400, DIM);
-            self.text(&v, x + 16, 293, w - 23, 39, 23, 700, WHITE);
+            self.text(&v, x + 14, 293, w - 17, 39, 18, 700, WHITE);
         }
         self.panel(27, 362, 9, 9, 5, a.color.get());
         self.label(
@@ -394,9 +396,9 @@ impl Canvas {
         };
         let label = if id == 109 {
             if a.instance.get() == Instance::Main {
-                "MuMu № 0   ⇄"
+                "MuMu № 0"
             } else {
-                "MuMu № 1   ⇄"
+                "MuMu № 1"
             }
         } else if id == 108 && a.focus.borrow().is_some() {
             "Снять фокус"
@@ -407,6 +409,26 @@ impl Canvas {
         let disabled = d.itemState & ODS_DISABLED != 0;
         let down = d.itemState & ODS_SELECTED != 0;
         self.fill(0, 0, w + 2, h + 2, BG);
+        if id == 112 {
+            self.panel(0, 0, w, h, 10, if down { 0x33474b } else { 0x1d2b2e });
+            let c = if disabled { DIM } else { MINT };
+            self.text("Графика", 14, 8, 105, 22, 14, 600, c);
+            self.poly(&[(114, 16), (120, 22), (126, 16)], c);
+            self.text(
+                a.graphics.get().label(),
+                14,
+                28,
+                125,
+                39,
+                18,
+                700,
+                if disabled { DIM } else { WHITE },
+            );
+            if d.itemState & ODS_FOCUS != 0 {
+                self.fill(48, 71, 50, 2, MINT);
+            }
+            return;
+        }
         if id == 107 {
             self.panel(0, 0, w, h, 10, if down { 0x464351 } else { 0x292529 });
             let color = if disabled { DIM } else { 0xff8974 };
@@ -447,6 +469,9 @@ impl Canvas {
                     _ => 0x2a303a,
                 },
             );
+        }
+        if id == 109 {
+            self.poly(&[(147, 15), (153, 21), (159, 15)], DIM);
         }
         if d.itemState & ODS_FOCUS != 0 {
             self.fill(w / 2 - 17, h - 5, 34, 2, if primary { BG } else { DIM });
@@ -499,8 +524,8 @@ impl App {
                 GetDlgItem(window, id),
                 (!busy
                     && (id != 105 || exists)
-                    && (!matches!(id, 101 | 103 | 109 | 110) || self.focus.borrow().is_none()))
-                    as i32,
+                    && (!matches!(id, 101 | 103 | 109 | 110 | 112)
+                        || self.focus.borrow().is_none())) as i32,
             );
         }
     }
@@ -534,7 +559,20 @@ impl App {
         KillTimer(hwnd, 2);
         KillTimer(hwnd, 4);
         let instance = self.instance.get();
-        if matches!(id, 103 | 109 | 110) && self.focus.borrow().is_some() {
+        if matches!(id, 103 | 109 | 110 | 112) && self.focus.borrow().is_some() {
+            return;
+        }
+        if id == 112 {
+            let new = self.graphics.get().next();
+            self.graphics.set(new);
+            let msg=match new {
+                Graphics::Keep=>"Графика останется как в MuMu. Для смены нажмите ещё раз.",
+                Graphics::Vulkan=>"Vulkan · Закройте MuMu и запустите «Игра + фокус». Ещё одно нажатие выберет DirectX.",
+                Graphics::DirectX=>"DirectX · При запуске проверю поддержку в MuMu. Для возврата графики нажмите ещё раз.",
+                Graphics::Saved=>"При следующем запуске закрытого MuMu верну графику из копии. Остальные параметры задаёт профиль.",
+            };
+            self.note(hwnd, msg.into(), MINT);
+            InvalidateRect(GetDlgItem(hwnd, 112), null(), 0);
             return;
         }
         if id == 111 {
@@ -550,6 +588,8 @@ impl App {
                 Instance::Main
             };
             self.instance.set(new);
+            self.graphics.set(Graphics::Keep);
+            InvalidateRect(GetDlgItem(hwnd, 112), null(), 0);
             let btn = GetDlgItem(hwnd, 109);
             SetWindowTextW(btn, wide(&format!("MuMu № {}", new.id())).as_ptr());
             self.note(
@@ -568,7 +608,7 @@ impl App {
             self.mode.set(self.mode.get().next());
             self.system.replace(platform::system(self.mode.get()));
             let text=match self.mode.get(){
-                Mode::Auto=>"Авто · исходное разрешение. От сети на 59–60 Гц запрашивается VSync.",
+                Mode::Auto=>"Авто · исходное разрешение. На 59–60 Гц от сети выбор VSync учитывает замеры.",
                 Mode::Native=>"60 FPS без VSync от сети · исходное разрешение. Нажмите ещё раз для «Авто».",
                 Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
                 Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Далее 648p.",
@@ -604,6 +644,9 @@ impl App {
             let selected = self.vm.borrow().clone();
             let focus = self.focus.borrow().is_some();
             let target = self.system.borrow().profile.fps;
+            if focus {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
             let (tx, rx) = channel();
             self.rx.replace(Some(rx));
             self.lock(hwnd, true);
@@ -650,7 +693,7 @@ impl App {
             && MessageBoxW(
                 hwnd,
                 wide(&format!(
-                    "Вернуть сохранённые значения FPS, разрешения, ядер и памяти для MuMu № {}?",
+                    "Вернуть сохранённые значения FPS, графики, разрешения, ядер и памяти для MuMu № {}?",
                     instance.id()
                 ))
                 .as_ptr(),
@@ -664,7 +707,10 @@ impl App {
             offer_close(hwnd);
         }
         self.system.replace(platform::system(self.mode.get()));
-        let profile = self.system.borrow().profile;
+        let mut profile = self.system.borrow().profile;
+        if !after_binding {
+            profile.graphics = self.graphics.get();
+        }
         let (tx, rx) = channel();
         self.rx.replace(Some(rx));
         self.note(hwnd, "Проверяю MuMuManager.exe…".into(), MINT);
@@ -749,11 +795,9 @@ impl App {
                         Ok(Status::Bind(Err(e), _, _)) => self.note(hwnd, e, RED),
                         Ok(Status::Focused(mut guard, summary)) => {
                             let power = guard.power_status();
-                            let priority = if guard.boosted() {
-                                "приоритет ↑"
-                            } else {
-                                "приоритет без изменений"
-                            };
+                            let priority = guard.optimizations();
+                            self.graphics.set(Graphics::Keep);
+                            InvalidateRect(GetDlgItem(hwnd, 112), null(), 0);
                             guard.start_monitor();
                             self.focus.replace(Some(guard));
                             let btn = GetDlgItem(hwnd, 108);
@@ -945,6 +989,7 @@ pub fn show() {
             instance: Cell::new(instance),
             focus: RefCell::new(None),
             mode: Cell::new(Mode::Auto),
+            graphics: Cell::new(Graphics::Keep),
             dpi,
             vm: RefCell::new(vm),
             system: RefCell::new(platform::system(Mode::Auto)),

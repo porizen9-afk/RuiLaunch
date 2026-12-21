@@ -147,6 +147,26 @@ impl Frames {
         }
         s
     }
+    pub fn pacing(&self) -> Option<(f64, f64, f64)> {
+        // Five rolling SurfaceFlinger windows are sampled during diagnostics.
+        // Skip single bursts, paused activities and interrupted runs.
+        if self.intervals.len() < 240
+            || self.intervals.iter().any(|&(_, dt)| dt > 1_000_000_000)
+            || [5, 10, 15, 20, 25]
+                .iter()
+                .filter(|&&t| self.intervals.iter().filter(|&&(s, _)| s == t).count() >= 40)
+                .count()
+                < 4
+        {
+            return None;
+        }
+        let (fps, p95, slow) = self.summary()?;
+        ((15.0..=66.).contains(&fps) && (5.0..=200.).contains(&p95)).then_some((
+            fps,
+            p95,
+            slow as f64 / self.intervals.len() as f64,
+        ))
+    }
     pub fn detail(&self) -> Option<String> {
         let (_, _, slow) = self.summary()?;
         let mut dt = self.intervals.iter().map(|&(_, v)| v).collect::<Vec<_>>();
@@ -206,6 +226,16 @@ mod tests {
         f.intervals.extend([(5, 36_000_000), (5, 47_000_000)]);
         assert!(f.detail().unwrap().contains("P99 36.0"));
         assert!(f.detail().unwrap().contains("2 из 100"));
+    }
+    #[test]
+    fn no_tuning_from_one_frame_window() {
+        let mut frames = Frames::default();
+        frames.intervals = vec![(5, 16_666_667); 250];
+        assert_eq!(frames.pacing(), None);
+        frames.intervals = (0..250).map(|i| (5 * (i / 50 + 1), 16_666_667)).collect();
+        assert!(frames.pacing().is_some());
+        frames.intervals.push((25, 2_000_000_000));
+        assert_eq!(frames.pacing(), None);
     }
     #[test]
     fn exact_package_only() {
