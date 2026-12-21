@@ -294,7 +294,8 @@ fn focus_only_running_game() {
 fn optional_ninety() {
     let p = plan(6, 7580, false, 60, Mode::Balanced.next());
     assert_eq!((p.fps, p.resolution), (90, None));
-    assert_eq!(Mode::Turbo.next(), Mode::Auto);
+    assert_eq!(Mode::Turbo.next(), Mode::Native);
+    assert_eq!(Mode::Native.next(), Mode::Auto);
 }
 
 #[test]
@@ -499,4 +500,55 @@ fn activity_report_rejects_non_game_and_invalid_ids() {
         assert!(bind_candidate(&m).is_err());
     }
     assert!(activity_package("previousActivity: x net.example.old/.Main").is_none());
+}
+#[test]
+fn sync_only_for_matching_display_and_reversible() {
+    let v = vm();
+    let d = folder("vsync");
+    let b = Store {
+        file: d.0.join("original.json"),
+        identity: "m".into(),
+    };
+    v.cfg.borrow_mut()[SYNC] = json!("false");
+    let profile = |hz, mode| plan(6, 7580, false, hz, mode);
+    for hz in [59, 60] {
+        let p = profile(hz, Mode::Auto);
+        assert_eq!(
+            (p.cores, p.gb, p.fps, p.resolution, p.vsync),
+            (4, 3, 60, None, Some(true))
+        );
+        optimize(&v, p, &b).unwrap();
+        assert_eq!(read(&v).unwrap()[SYNC], "true");
+        let p = profile(hz, Mode::Native);
+        assert_eq!((p.fps, p.resolution), (60, None));
+        optimize(&v, p, &b).unwrap();
+        assert_eq!(read(&v).unwrap()[SYNC], "false");
+    }
+    for hz in [0, 75, 120, 144] {
+        assert_eq!(profile(hz, Mode::Auto).vsync, None);
+    }
+    assert_eq!(plan(6, 7580, true, 60, Mode::Auto).vsync, None);
+    optimize(&v, profile(60, Mode::Auto), &b).unwrap();
+    restore(&v, &b).unwrap();
+    assert_eq!(read(&v).unwrap()[SYNC], "false");
+}
+#[test]
+fn alternative_apk_requires_confirmation_and_unique_name() {
+    let v = vm();
+    v.online.set(true);
+    v.installed.set(false);
+    v.apps
+        .replace(json!({"net.example.br":{"appName":"Black Russia"}}));
+    let d = folder("alternate");
+    let r = run_here(&v, &d, Action::Focus).unwrap();
+    assert_eq!(r.suggested.as_deref(), Some("net.example.br"));
+    assert!(!r.game_ready && v.calls.borrow().iter().all(|c| !c.contains("launch -pkg")));
+    v.apps.borrow_mut()["net.example.second"] = json!({"label":"BLACKRUSSIA"});
+    assert_eq!(suggested_game(&v.apps.borrow()), None);
+    assert_eq!(
+        suggested_game(&json!({"com.android.vending":{"label":"BLACK RUSSIA"}})),
+        None
+    );
+    v.apps.borrow_mut()["active"] = json!({"packageName":"net.example.br/.Activity"});
+    assert_eq!(active_game(&v.apps.borrow()), Some("net.example.br"));
 }

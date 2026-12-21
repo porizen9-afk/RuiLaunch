@@ -174,3 +174,132 @@ fn own_process_yields_valid_cpu_and_working_set_without_gpu() {
     assert!(second.gpu.is_none());
     assert!(second.boosted.is_some());
 }
+
+// Separate from GPU enumeration: the automatic sample requests just two scalar
+// counters and available memory. No ADB commands or roster of other processes.
+#[derive(Default)]
+pub(super) struct Counters {
+    mhz: isize,
+    reads: isize,
+}
+impl Counters {
+    pub(super) unsafe fn attach(query: isize) -> Self {
+        let add = |path: &str| {
+            let mut h = 0;
+            if PdhAddEnglishCounterW(query, wide(path).as_ptr(), 0, &mut h) == 0 {
+                h
+            } else {
+                0
+            }
+        };
+        Self {
+            mhz: add(r"\Processor Information(_Total)\Processor Frequency"),
+            reads: add(r"\Memory\Page Reads/sec"),
+        }
+    }
+    pub(super) unsafe fn read(&self, ready: bool) -> crate::stability::Host {
+        use windows_sys::Win32::System::SystemInformation::*;
+        // pdh.h defines this flag but windows-sys 0.59 omits it.
+        const PDH_FMT_NOCAP100: u32 = 0x8000;
+        let value = |h| {
+            let mut v: PDH_FMT_COUNTERVALUE = zeroed();
+            if !ready
+                || h == 0
+                || PdhGetFormattedCounterValue(
+                    h,
+                    PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
+                    null_mut(),
+                    &mut v,
+                ) != 0
+                || v.CStatus > 1
+            {
+                return None;
+            }
+            let x = v.Anonymous.doubleValue;
+            (x.is_finite() && x >= 0.).then(|| x.round() as u32)
+        };
+        let mut r: MEMORYSTATUSEX = zeroed();
+        r.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        crate::stability::Host {
+            free: (GlobalMemoryStatusEx(&mut r) != 0).then_some(r.ullAvailPhys / 1048576),
+            mhz: value(self.mhz).filter(|n| *n > 0),
+            reads: value(self.reads),
+        }
+    }
+}
+pub(super) fn automatic(instance: super::Instance) -> std::sync::mpsc::Sender<()> {
+    use std::{sync::mpsc, time::Duration};
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let wait = |sec| {
+            matches!(
+                rx.recv_timeout(Duration::from_secs(sec)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        };
+        if !wait(15) {
+            return;
+        }
+        let samples = collect(60, || wait(1));
+        if samples.len() != 60 {
+            return;
+        }
+        if let Ok(dir) = super::root() {
+            let id = instance.id();
+            let header=format!("RuiLaunch · Фокус · MuMu № {id} · 60 с\r\nТолько показатели Windows. Для времени кадров откройте «Замер и FPS».\r\n");
+            let mut report = header + &crate::stability::report(&samples);
+            report.push_str("\r\nsecond,available_mb,cpu_mhz,page_reads_per_sec\r\n");
+            for (i, s) in samples.iter().enumerate() {
+                report.push_str(&format!(
+                    "{},{},{}\r\n",
+                    i + 1,
+                    s.free.map(|n| n.to_string()).unwrap_or_default(),
+                    s.fields()
+                ));
+            }
+            let _ = std::fs::write(dir.join(format!("focus-{id}.txt")), report);
+        }
+    });
+    tx
+}
+
+fn collect(count: usize, wait: impl Fn() -> bool) -> Vec<crate::stability::Host> {
+    let mut samples = Vec::with_capacity(count);
+    let mut q = 0;
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let counters = if PdhOpenQueryW(std::ptr::null(), 0, &mut q) == 0 {
+            let c = Counters::attach(q);
+            PdhCollectQueryData(q);
+            c
+        } else {
+            Counters::default()
+        };
+        for _ in 0..count {
+            if !wait() {
+                break;
+            }
+            samples.push(counters.read(q != 0 && PdhCollectQueryData(q) == 0));
+        }
+        if q != 0 {
+            PdhCloseQuery(q);
+        }
+    }
+
+    samples
+}
+#[test]
+fn live_windows_sampling_and_cancellation() {
+    std::thread::spawn(|| {
+        let samples = collect(2, || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            true
+        });
+        assert_eq!(samples.len(), 2);
+        assert!(samples.iter().all(|s| s.free.is_some_and(|v| v > 0)));
+        assert!(samples.iter().all(|s| s.mhz.is_none_or(|v| v > 100)));
+        assert!(collect(60, || false).is_empty());
+    })
+    .join()
+    .unwrap();
+}

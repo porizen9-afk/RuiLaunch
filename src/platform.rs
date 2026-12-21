@@ -44,7 +44,7 @@ pub fn system(mode: Mode) -> System {
         ram.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         GlobalMemoryStatusEx(&mut ram);
         let mut p: SYSTEM_POWER_STATUS = zeroed();
-        let battery = GetSystemPowerStatus(&mut p) != 0 && p.ACLineStatus == 0;
+        let battery = GetSystemPowerStatus(&mut p) == 0 || p.ACLineStatus != 1;
         let mut n = 0;
         GetLogicalProcessorInformation(null_mut(), &mut n);
         let mut buf: Vec<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> =
@@ -347,6 +347,20 @@ impl Manager for Exe {
         crate::core::activity_package(&crate::frames::text(&raw, self.1.id())).map(str::to_owned)
     }
 
+    fn installed(&self, pkg: &str) -> bool {
+        if !crate::core::valid_package(pkg) {
+            return false;
+        }
+        let cmd = format!("shell pm path {pkg}");
+        self.raw(&["adb", "-v", self.1.id(), "-c", &cmd], 3)
+            .ok()
+            .is_some_and(|b| {
+                crate::frames::text(&b, self.1.id())
+                    .lines()
+                    .map(str::trim)
+                    .any(|s| s.starts_with("package:/") && s.ends_with(".apk"))
+            })
+    }
     fn instance(&self) -> Instance {
         self.1
     }
@@ -398,7 +412,7 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
     } else {
         &bound
     };
-    let mut foreground = apps.as_ref().is_some_and(|v| v["active"] == package);
+    let mut foreground = apps.as_ref().and_then(crate::core::active_id) == Some(package);
     let mut surface = None;
     for attempt in 0..2 {
         if attempt > 0 {
@@ -449,11 +463,11 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
             "Слой игры не найден"
         };
         if let Some(name) = crate::frames::layer(&list, package) {
-            surface = Some(name.to_owned());
+            surface = Some((name.to_owned(), attempt));
             break;
         }
     }
-    let Some(name) = surface else {
+    let Some((name, attempt)) = surface else {
         if !foreground {
             foreground = exe.foreground().as_deref() == Some(package);
         }
@@ -467,7 +481,28 @@ fn sample_game(manager: Option<PathBuf>, instance: Instance) -> crate::frames::F
     let start = Instant::now();
     for offset in [0_u32, 5, 10, 15, 20, 25] {
         thread::sleep(Duration::from_secs(offset.into()).saturating_sub(start.elapsed()));
-        let Some(data) = adb(&command) else {
+        let data = if attempt == 0 {
+            adb(&command)
+        } else {
+            // Keep the command style that succeeded for --list.
+            exe.raw(
+                &[
+                    "adb",
+                    "-v",
+                    instance.id(),
+                    "-c",
+                    "shell",
+                    "dumpsys",
+                    "SurfaceFlinger",
+                    "--latency",
+                    &format!("'{name}'"),
+                ],
+                3,
+            )
+            .ok()
+            .map(|b| crate::frames::text(&b, instance.id()))
+        };
+        let Some(data) = data else {
             frames.reason = "ADB не ответил";
             break;
         };
@@ -530,6 +565,7 @@ pub fn probe(
     let bit = |v: Option<bool>| v.map(|b| u8::from(b).to_string()).unwrap_or_default();
     let instance_id = instance.id();
     let cap = cap.map(|c| c.to_string()).unwrap_or_default();
+    let observed_dynamic = dynamic;
     let dynamic = bit(dynamic);
     let mut min_avail = u64::MAX;
     let mut cpu_peak = 0.;
@@ -539,9 +575,12 @@ pub fn probe(
     let mut working = 0;
     let (mut q, mut counter) = (0, 0);
     let mut processors = Vec::new();
+    let mut extra = metrics::Counters::default();
+    let mut hosts = Vec::with_capacity(30);
     let mut peak_logical = None::<u32>;
     unsafe {
         if PdhOpenQueryW(null(), 0, &mut q) == 0 {
+            extra = metrics::Counters::attach(q);
             PdhAddEnglishCounterW(
                 q,
                 wide(r"\PhysicalDisk(_Total)\% Idle Time").as_ptr(),
@@ -570,7 +609,7 @@ pub fn probe(
         machine.sample(prev.map(|t| t.1), false);
     }
     let mut rows = vec![
-        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal,mumu_instance,mumu_fps_cap,mumu_dynamic_fps,ac_power,windows_ac_best,mumu_vsync,mumu_vm_status,focus_at_start,target_fps".to_string(),
+        "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal,mumu_instance,mumu_fps_cap,mumu_dynamic_fps,ac_power,windows_ac_best,mumu_vsync,mumu_vm_status,focus_at_start,target_fps,cpu_mhz,page_reads_per_sec".to_string(),
     ];
     for n in 1..=30 {
         progress(&format!(
@@ -593,14 +632,7 @@ pub fn probe(
         let mut gpu_ready = false;
         let mut busiest = None::<(u32, usize)>;
         let mut busy = None;
-        let mut free = None;
         unsafe {
-            let mut r: MEMORYSTATUSEX = zeroed();
-            r.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-            if GlobalMemoryStatusEx(&mut r) != 0 {
-                min_avail = min_avail.min(r.ullAvailPhys / 1048576);
-                free = Some(r.ullAvailPhys / 1048576)
-            }
             let mut pm: PROCESS_MEMORY_COUNTERS = zeroed();
             if GetProcessMemoryInfo(
                 GetCurrentProcess(),
@@ -642,13 +674,19 @@ pub fn probe(
                 }
             }
         }
+        let host = unsafe { extra.read(gpu_ready) };
+        let free = host.free;
+        if let Some(n) = free {
+            min_avail = min_avail.min(n);
+        }
+        hosts.push(host);
         let sample = vm
             .as_mut()
             .map(|m| m.sample(next.map(|t| t.1), gpu_ready))
             .unwrap_or_default();
         let (ac, best) = crate::power::win::status();
         rows.push(format!(
-            "{n},{},{},{},{working},{},{},{},{},{},{},{instance_id},{cap},{dynamic},{},{},{},{vm_status},{},{target}",
+            "{n},{},{},{},{working},{},{},{},{},{},{},{instance_id},{cap},{dynamic},{},{},{},{vm_status},{},{target},{}",
             cpu.map(|v| v.to_string()).unwrap_or_default(),
             free.map(|v| v.to_string()).unwrap_or_default(),
             busy.map(|v| v.to_string()).unwrap_or_default(),
@@ -659,7 +697,7 @@ pub fn probe(
             sample.gpu.map(|v| format!("{v:.1}")).unwrap_or_default(),
             bit(sample.boosted),
             bit(ac),
-            bit(best), bit(sync),u8::from(focus)
+            bit(best), bit(sync),u8::from(focus),host.fields()
         ));
     }
     if q != 0 {
@@ -669,10 +707,6 @@ pub fn probe(
     }
     let dir = root()?;
     let frames = android.join().unwrap_or_default();
-    fs::create_dir_all(&dir)
-        .and_then(|_| fs::write(dir.join("frames.csv"), frames.csv()))
-        .and_then(|_| fs::write(dir.join("load.csv"), rows.join("\r\n")))
-        .map_err(|_| "Не удалось сохранить локальный отчёт.")?;
     let cpu = if count == 0 {
         "н/д".into()
     } else {
@@ -699,6 +733,27 @@ pub fn probe(
         Some(value) => format!("Лимит MuMu {value}"),
         None => "Лимит MuMu неизвестен".into(),
     };
+    let detail = frames.detail().unwrap_or_default();
+    let switch = |v: Option<bool>| match v {
+        Some(true) => "вкл.",
+        Some(false) => "выкл.",
+        _ => "н/д",
+    };
+    let report=format!("RuiLaunch · MuMu № {instance_id} · 30 с · цель {target} FPS\r\n{rendered}\r\n{detail}{cap_text} · VSync {} · динамический FPS {}\r\nЦП {cpu} · {logical} · пик диска {d}\r\n{}",
+        switch(sync),switch(observed_dynamic),crate::stability::report(&hosts));
+    fs::create_dir_all(&dir).map_err(|_| "Не удалось создать папку отчётов.")?;
+    for (name, data) in [
+        ("frames.csv", frames.csv()),
+        ("result.txt", report),
+        ("load.csv", rows.join("\r\n")),
+    ] {
+        let path = dir.join(name);
+        if path.is_file() {
+            let _ = fs::copy(&path, dir.join(format!("previous-{name}")));
+        }
+        fs::write(path, data)
+            .map_err(|_| "Не удалось записать отчёт. Закройте открытые CSV и повторите замер.")?;
+    }
     Ok(format!(
         "{rendered}  ·  {cap_text}\nЦП {cpu}  ·  {logical}  ·  Диск {d}  ·  Доступно от {ram}"
     ))
@@ -874,7 +929,23 @@ impl Drop for Priority {
         }
     }
 }
+pub fn open_reports() -> Res<()> {
+    let dir = root()?;
+    fs::create_dir_all(&dir).map_err(|_| "Нет доступа к папке отчётов.")?;
+    let mut buf = [0u16; 32768];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err("Проводник недоступен.".into());
+    }
+    let path = PathBuf::from(data_string(&buf[..len])).join("explorer.exe");
+    Command::new(path)
+        .arg(dir)
+        .spawn()
+        .map_err(|_| "Не удалось открыть папку.")?;
+    Ok(())
+}
 pub struct Focus {
+    monitor: Option<std::sync::mpsc::Sender<()>>,
     power: Option<crate::power::Boost<crate::power::win::Windows>>,
     instance: Instance,
     priority: Option<Priority>,
@@ -885,6 +956,9 @@ pub struct Focus {
     missed: bool,
 }
 impl Focus {
+    pub fn start_monitor(&mut self) {
+        self.monitor = Some(metrics::automatic(self.instance));
+    }
     pub fn boosted(&self) -> bool {
         self.priority.is_some()
     }
@@ -926,14 +1000,20 @@ impl Focus {
         if allow_query && self.checked.elapsed() >= Duration::from_secs(wait) {
             let path = self.path.clone();
             let pid = self.pid;
+            let live_handle = self.priority.is_some();
             let instance = self.instance;
             let (tx, rx) = std::sync::mpsc::channel();
             self.check = Some(rx);
             thread::spawn(move || {
-                let ok = named(&path)
-                    && is_netease(&path)
-                    && crate::core::game_session(&Exe(path, instance))
-                        .is_ok_and(|now| pid.is_none() || now == pid);
+                let m = Exe(path, instance);
+                let ok = named(&m.0)
+                    && is_netease(&m.0)
+                    && if live_handle || pid.is_none() {
+                        // The original process handle is checked on each timer tick.
+                        crate::core::game_running(&m)
+                    } else {
+                        crate::core::game_session(&m).is_ok_and(|now| now == pid)
+                    };
                 let _ = tx.send(ok);
             });
         }
@@ -970,6 +1050,7 @@ pub fn focus(m: Exe) -> Res<Focus> {
         crate::power::Boost::start(crate::power::win::Windows, dir.join("power-ac.txt"))
     });
     Ok(Focus {
+        monitor: None,
         power,
         priority,
         instance: m.1,
@@ -1001,6 +1082,7 @@ fn focus_restores_child_priority() {
         let set = SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS);
         let changed = GetPriorityClass(handle);
         let mut focus = Focus {
+            monitor: None,
             power: None,
             instance: Instance::Main,
             priority: Some(guard),

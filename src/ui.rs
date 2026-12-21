@@ -28,7 +28,8 @@ const RED: u32 = 0xff5948;
 const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
-const IDS: [(i32, &str, i32, i32, i32, i32); 10] = [
+const IDS: [(i32, &str, i32, i32, i32, i32); 11] = [
+    (111, "Отчёты", 574, 10, 100, 36),
     (108, "Игра + фокус", 26, 411, 338, 54),
     (102, "Google Play", 554, 411, 120, 54),
     (101, "Игра без фокуса", 374, 411, 170, 54),
@@ -41,7 +42,7 @@ const IDS: [(i32, &str, i32, i32, i32, i32); 10] = [
     (107, "Режим", 26, 265, 170, 76),
 ];
 enum Status {
-    Bind(Res<String>, Instance),
+    Bind(Res<String>, Instance, Option<i32>),
     Focused(platform::Focus, String),
     Progress(String),
     Done(Res<Outcome>),
@@ -305,9 +306,9 @@ impl Canvas {
             } else {
                 "От сети"
             },
-            479,
+            444,
             12,
-            195,
+            116,
             32,
             14,
             600,
@@ -431,7 +432,7 @@ impl Canvas {
             }
             return;
         }
-        if primary || id == 102 || id == 101 || id == 109 || down {
+        if primary || id == 102 || id == 101 || id == 109 || id == 111 || down {
             self.panel(
                 0,
                 0,
@@ -526,7 +527,7 @@ impl App {
         SetWindowTextW(btn, wide("Игра + фокус").as_ptr());
         InvalidateRect(btn, null(), 0);
     }
-    unsafe fn click(&self, hwnd: HWND, id: i32) {
+    unsafe fn click(&self, hwnd: HWND, id: i32, after_binding: bool) {
         if self.rx.borrow().is_some() {
             return;
         }
@@ -534,6 +535,12 @@ impl App {
         KillTimer(hwnd, 4);
         let instance = self.instance.get();
         if matches!(id, 103 | 109 | 110) && self.focus.borrow().is_some() {
+            return;
+        }
+        if id == 111 {
+            if let Err(e) = platform::open_reports() {
+                self.note(hwnd, e, RED);
+            }
             return;
         }
         if id == 109 {
@@ -561,7 +568,8 @@ impl App {
             self.mode.set(self.mode.get().next());
             self.system.replace(platform::system(self.mode.get()));
             let text=match self.mode.get(){
-                Mode::Auto=>"Авто · лимит 60 FPS. Возвращает разрешение из первой копии MuMu.",
+                Mode::Auto=>"Авто · исходное разрешение. От сети на 59–60 Гц запрашивается VSync.",
+                Mode::Native=>"60 FPS без VSync от сети · исходное разрешение. Нажмите ещё раз для «Авто».",
                 Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
                 Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Далее 648p.",
                 Mode::Balanced=>"648p · 1152 × 648, на 19% меньше пикселей, чем в 720p. Далее 90 FPS.",
@@ -588,7 +596,7 @@ impl App {
             std::thread::spawn(move || {
                 let result =
                     platform::Exe::open(path, instance).and_then(|m| core::bind_candidate(&m));
-                let _ = tx.send(Status::Bind(result, instance));
+                let _ = tx.send(Status::Bind(result, instance, None));
             });
             return;
         }
@@ -607,6 +615,7 @@ impl App {
                 let _ = tx.send(Status::Done(result.map(|message| Outcome {
                     message,
                     game_ready: false,
+                    suggested: None,
                 })));
             });
             return;
@@ -651,6 +660,9 @@ impl App {
         {
             return;
         }
+        if action == Action::Focus && !after_binding {
+            offer_close(hwnd);
+        }
         self.system.replace(platform::system(self.mode.get()));
         let profile = self.system.borrow().profile;
         let (tx, rx) = channel();
@@ -671,6 +683,9 @@ impl App {
                         let _ = tx.send(Status::Progress(s.to_owned()));
                     },
                 )?;
+                if let Some(pkg) = out.suggested {
+                    return Ok(Status::Bind(Ok(pkg), instance, Some(id)));
+                }
                 if out.game_ready {
                     if let Ok(dir) = platform::root() {
                         let _ = std::fs::write(dir.join("instance.txt"), instance.id());
@@ -703,8 +718,8 @@ impl App {
                     KillTimer(hwnd, 1);
                     self.rx.replace(None);
                     match done {
-                        Ok(Status::Bind(Ok(id), instance)) => {
-                            let prompt=format!("В MuMu № {} открыто приложение\n{id}\n\nЭто ваша Black Russia? Сохранить пакет для запуска и замера?",instance.id());
+                        Ok(Status::Bind(Ok(id), instance, retry)) => {
+                            let prompt=format!("В MuMu № {} найдено приложение\n{id}\n\nЭто ваша Black Russia? Сохранить пакет для запуска и замера?",instance.id());
                             if MessageBoxW(
                                 hwnd,
                                 wide(&prompt).as_ptr(),
@@ -715,6 +730,11 @@ impl App {
                                 match platform::root()
                                     .and_then(|dir| core::save_binding(&dir, instance, &id))
                                 {
+                                    Ok(()) if retry.is_some() => {
+                                        self.lock(hwnd, false);
+                                        self.click(hwnd, retry.unwrap(), true);
+                                        return;
+                                    }
                                     Ok(()) => self.note(
                                         hwnd,
                                         "APK привязан. Теперь нажмите «Игра + фокус».".into(),
@@ -726,19 +746,20 @@ impl App {
                                 self.note(hwnd, "Привязка не менялась.".into(), DIM);
                             }
                         }
-                        Ok(Status::Bind(Err(e), _)) => self.note(hwnd, e, RED),
-                        Ok(Status::Focused(guard, summary)) => {
+                        Ok(Status::Bind(Err(e), _, _)) => self.note(hwnd, e, RED),
+                        Ok(Status::Focused(mut guard, summary)) => {
                             let power = guard.power_status();
                             let priority = if guard.boosted() {
                                 "приоритет ↑"
                             } else {
                                 "приоритет без изменений"
                             };
+                            guard.start_monitor();
                             self.focus.replace(Some(guard));
                             let btn = GetDlgItem(hwnd, 108);
                             SetWindowTextW(btn, wide("Снять фокус").as_ptr());
                             InvalidateRect(btn, null(), 0);
-                            offer_close(hwnd);
+
                             self.note(hwnd, format!("{power} · {priority}\n{summary}"), MINT);
                             SetTimer(hwnd, 3, 2000, None);
                             SetTimer(hwnd, 4, 6000, None);
@@ -771,9 +792,27 @@ impl App {
     unsafe fn dispatch(&self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         match msg {
             WM_ERASEBKGND => return 1,
+            WM_SIZE => {
+                // Give Windows permission to reclaim the minimized launcher's
+                // pages first. Never trim another process or flush file caches.
+                use windows_sys::Win32::System::Threading::*;
+                let info = MEMORY_PRIORITY_INFORMATION {
+                    MemoryPriority: if w == SIZE_MINIMIZED as usize {
+                        MEMORY_PRIORITY_LOW
+                    } else {
+                        MEMORY_PRIORITY_NORMAL
+                    },
+                };
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessMemoryPriority,
+                    (&info as *const MEMORY_PRIORITY_INFORMATION).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                );
+            }
             WM_COMMAND => {
                 if w >> 16 == 0 {
-                    self.click(hwnd, (w & 65535) as i32)
+                    self.click(hwnd, (w & 65535) as i32, false)
                 }
             }
             WM_TIMER if w == 3 => {

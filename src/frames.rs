@@ -78,12 +78,12 @@ pub fn layer<'a>(lines: &'a str, package: &str) -> Option<&'a str> {
                 return false;
             };
             let Some(rest) = rest
-                .trim_start_matches([' ', '[', '-', ':'])
+                .trim_start_matches([' ', '[', '-', ':', '('])
                 .strip_prefix(package)
             else {
                 return false;
             };
-            rest.starts_with('/') || rest.starts_with(']')
+            rest.starts_with('/') || rest.starts_with(']') || rest.starts_with(')')
         })
         .max_by_key(|s| (s.contains("(BLAST)"), !s.contains("Background")))
 }
@@ -147,6 +147,19 @@ impl Frames {
         }
         s
     }
+    pub fn detail(&self) -> Option<String> {
+        let (_, _, slow) = self.summary()?;
+        let mut dt = self.intervals.iter().map(|&(_, v)| v).collect::<Vec<_>>();
+        let count = dt.len();
+        let tail = if count >= 100 {
+            dt.sort_unstable();
+            let p99 = dt[(99 * count).div_ceil(100) - 1] as f64 / 1e6;
+            format!("P99 {p99:.1} мс · ")
+        } else {
+            String::new()
+        };
+        Some(format!("{tail}интервалы от 25 мс — {slow} из {count}. Это выборки Android, часть кадров между замерами пропущена.\r\n"))
+    }
     pub fn summary(&self) -> Option<(f64, f64, usize)> {
         if self.intervals.len() < 20 {
             return None;
@@ -171,6 +184,8 @@ mod tests {
         let id = "SurfaceView[com.example.client/.Game](BLAST)#381";
         assert_eq!(super::layer(id, "com.example.client"), Some(id));
         assert_eq!(super::layer(id, "com.example"), None);
+        let id = "SurfaceView(com.example.client/.Game)#2";
+        assert_eq!(super::layer(id, "com.example.client"), Some(id));
     }
     fn text(bytes: &[u8]) -> String {
         super::text(bytes, "0")
@@ -181,6 +196,16 @@ mod tests {
             s.push_str(&format!("1 {} 2\n", start + i * period))
         }
         s
+    }
+    #[test]
+    fn tail_uses_enough_real_intervals() {
+        let mut f = Frames::default();
+        assert_eq!(f.detail(), None);
+        f.intervals = vec![(5, 16_666_667); 98];
+        assert!(!f.detail().unwrap().contains("P99"));
+        f.intervals.extend([(5, 36_000_000), (5, 47_000_000)]);
+        assert!(f.detail().unwrap().contains("P99 36.0"));
+        assert!(f.detail().unwrap().contains("2 из 100"));
     }
     #[test]
     fn exact_package_only() {

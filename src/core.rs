@@ -26,6 +26,7 @@ const KEYS: [&str; 10] = [FPS, CPU, RAM, PERF, W, H, DPI, MODE, DYNAMIC, SYNC];
 #[derive(Debug, Clone, Copy)]
 pub struct Profile {
     pub on_ac: bool,
+    pub vsync: Option<bool>,
     pub fps: u32,
     pub cores: u32,
     pub gb: u32,
@@ -38,6 +39,7 @@ pub enum Mode {
     Fast,
     Balanced,
     Turbo,
+    Native,
 }
 impl Mode {
     pub fn next(self) -> Self {
@@ -46,7 +48,8 @@ impl Mode {
             Self::Steady => Self::Fast,
             Self::Fast => Self::Balanced,
             Self::Balanced => Self::Turbo,
-            Self::Turbo => Self::Auto,
+            Self::Turbo => Self::Native,
+            Self::Native => Self::Auto,
         }
     }
     pub fn label(self) -> &'static str {
@@ -56,6 +59,7 @@ impl Mode {
             Self::Fast => "720p",
             Self::Balanced => "648p",
             Self::Turbo => "90 FPS",
+            Self::Native => "Без VSync",
         }
     }
 }
@@ -69,17 +73,22 @@ pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Prof
         Mode::Steady => stable,
         Mode::Fast | Mode::Balanced => 60,
 
-        Mode::Auto => 60,
+        Mode::Auto | Mode::Native => 60,
         Mode::Turbo => 90,
     };
     let resolution = match mode {
-        Mode::Auto | Mode::Turbo => None,
+        Mode::Auto | Mode::Turbo | Mode::Native => None,
         Mode::Steady => Some((960, 540, 180)),
         Mode::Fast => Some((1280, 720, 240)),
         Mode::Balanced => Some((1152, 648, 216)),
     };
     Profile {
         on_ac: !battery,
+        vsync: match (battery, mode, hz) {
+            (false, Mode::Auto, 59 | 60) => Some(true),
+            (false, Mode::Native | Mode::Turbo, _) => Some(false),
+            _ => None,
+        },
         fps,
         cores: if cores >= 6 && !low { 4 } else { 2 },
         gb: if low {
@@ -120,6 +129,9 @@ pub trait Manager {
         None
     }
 
+    fn installed(&self, _pkg: &str) -> bool {
+        false
+    }
     fn instance(&self) -> Instance;
     fn call(&self, args: &[&str]) -> Res<Value>;
     fn optimize_new_vm(&self, _pid: u32) -> bool {
@@ -430,19 +442,17 @@ pub fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
             ),
         },
     ];
-    for (key, disable, name) in [
-        (DYNAMIC, p.on_ac, "Дин. FPS"),
-        (SYNC, p.on_ac && p.fps > 60, "VSync"),
+    for (key, setting, name) in [
+        (DYNAMIC, p.on_ac.then_some(false), "Дин. FPS"),
+        (SYNC, p.vsync, "VSync"),
     ] {
         if let Some(value) = saved.get(key).filter(|_| old.contains_key(key)) {
-            let desired = if disable {
-                if matches!(value.as_str(), "0" | "1") {
-                    "0"
-                } else {
-                    "false"
-                }
-            } else {
-                value.as_str()
+            let desired = match (setting, matches!(value.as_str(), "0" | "1")) {
+                (Some(true), true) => "1",
+                (Some(true), false) => "true",
+                (Some(false), true) => "0",
+                (Some(false), false) => "false",
+                (None, _) => value.as_str(),
             };
             if !matches(&old, &Values::from([(key.into(), desired.into())])) {
                 let state = if matches!(desired, "0" | "false") {
@@ -504,12 +514,14 @@ pub enum Action {
 pub struct Outcome {
     pub message: String,
     pub game_ready: bool,
+    pub suggested: Option<String>,
 }
 impl Outcome {
     fn note(message: String) -> Self {
         Self {
             message,
             game_ready: false,
+            suggested: None,
         }
     }
 }
@@ -560,11 +572,13 @@ pub fn activity_package(text: &str) -> Option<&str> {
     }
     None
 }
-fn active_id(list: &Value) -> Option<&str> {
+pub fn active_id(list: &Value) -> Option<&str> {
     let active = list.get("active")?;
     let id = active
         .as_str()
-        .or_else(|| active.get("package")?.as_str())?
+        .or_else(|| active.get("package")?.as_str())
+        .or_else(|| active.get("package_name")?.as_str())
+        .or_else(|| active.get("packageName")?.as_str())?
         .split('/')
         .next()?;
     valid_package(id).then_some(id)
@@ -574,22 +588,35 @@ pub fn active_game(list: &Value) -> Option<&str> {
     if id == BLACK {
         return Some(BLACK);
     }
-    let metadata = list.get(id)?;
-    let name = metadata
-        .get("app_name")
-        .or_else(|| metadata.get("name"))?
-        .as_str()?
-        .trim();
-    (name.eq_ignore_ascii_case("BLACK RUSSIA") || name.eq_ignore_ascii_case("BLACKRUSSIA"))
-        .then_some(id)
+    named_game(list.get(id)?).then_some(id)
+}
+fn named_game(metadata: &Value) -> bool {
+    ["app_name", "name", "appName", "label"].iter().any(|key| {
+        metadata.get(key).and_then(Value::as_str).is_some_and(|s| {
+            let s = s.trim();
+            s.eq_ignore_ascii_case("BLACK RUSSIA") || s.eq_ignore_ascii_case("BLACKRUSSIA")
+        })
+    })
+}
+// A display name is not proof of identity. Only offer the package for confirmation.
+pub fn suggested_game(list: &Value) -> Option<String> {
+    let mut ids = list
+        .as_object()?
+        .iter()
+        .filter(|(k, v)| valid_package(k) && named_game(v))
+        .map(|(k, _)| k);
+    let id = ids.next()?;
+    (ids.next().is_none() && id != BLACK).then(|| id.clone())
 }
 pub fn bind_candidate(m: &impl Manager) -> Res<String> {
     let list = m
         .call(&["control", "-v", m.instance().id(), "app", "info", "-i"])
         .unwrap_or(Value::Null);
-    active_id(&list)
+    active_game(&list)
         .map(str::to_owned)
         .or_else(|| m.foreground().filter(|s| valid_package(s)))
+        .or_else(|| active_id(&list).map(str::to_owned))
+        .or_else(|| suggested_game(&list))
         .ok_or_else(|| {
             "Откройте саму игру в выбранном MuMu и нажмите «Привязать APK» ещё раз.".into()
         })
@@ -622,14 +649,20 @@ fn app_state(m: &impl Manager, pkg: &str) -> Option<String> {
         || (pkg != PLAY && m.foreground().as_deref() == Some(pkg))
     {
         Some("running".into())
-    } else if state.as_deref() == Some("stopped") || list.get(pkg).is_some_and(Value::is_object) {
+    } else if state.as_deref() == Some("stopped")
+        || list.get(pkg).is_some_and(Value::is_object)
+        || (valid_package(pkg) && m.installed(pkg))
+    {
         Some("stopped".into())
     } else {
         None
     }
 }
+pub fn game_running(m: &impl Manager) -> bool {
+    app_state(m, &m.game()).as_deref() == Some("running")
+}
 pub fn game_session(m: &impl Manager) -> Res<Option<u32>> {
-    if app_state(m, &m.game()).as_deref() != Some("running") {
+    if !game_running(m) {
         return Err("MuMu не подтвердил запуск Black Russia.".into());
     }
     // Power mode only needs a confirmed running game. Never modify a Windows
@@ -733,6 +766,20 @@ pub fn run(
         }
     }
     if state.is_none() {
+        if pkg == BLACK && matches!(action, Action::Game | Action::Focus) {
+            if let Some(id) = m
+                .call(&["control", "-v", m.instance().id(), "app", "info", "-i"])
+                .ok()
+                .as_ref()
+                .and_then(suggested_game)
+            {
+                return Ok(Outcome {
+                    message: "Найден другой пакет игры.".into(),
+                    game_ready: false,
+                    suggested: Some(id),
+                });
+            }
+        }
         return Ok(Outcome::note(format!(
             "MuMu № {} не нашёл {label}. Для игры откройте её в MuMu и нажмите «Привязать APK».",
             m.instance().id()
@@ -743,6 +790,7 @@ pub fn run(
         return Ok(Outcome {
             message: "Игра уже запущена. Для смены лимита сначала закройте MuMu.".into(),
             game_ready: true,
+            suggested: None,
         });
     }
     app(m, pkg, "launch")?;
@@ -752,6 +800,7 @@ pub fn run(
             return Ok(Outcome {
                 message: format!("{label} · {summary}"),
                 game_ready: pkg != PLAY,
+                suggested: None,
             });
         }
     }

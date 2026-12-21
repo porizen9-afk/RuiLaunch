@@ -4,6 +4,7 @@ mod frames;
 #[cfg(windows)]
 mod platform;
 mod power;
+mod stability;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
