@@ -118,6 +118,11 @@ pub(super) fn prefer_unsynced(
                 v.get(key)?;
             }
         }
+        if !managed_display(current) {
+            for k in [MODE, W, H, DPI] {
+                v.insert(k.into(), current.get(k)?.clone());
+            }
+        }
         v.insert(RENDER.into(), current.get(RENDER)?.clone());
         for (k, s) in [
             (FPS, "60".to_string()),

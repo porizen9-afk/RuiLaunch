@@ -31,7 +31,7 @@ const HH: i32 = 532;
 const IDS: [(i32, &str, i32, i32, i32, i32); 12] = [
     (112, "Графика", 206, 265, 146, 76),
     (111, "Отчёты", 574, 10, 100, 36),
-    (108, "Игра + фокус", 26, 411, 338, 54),
+    (108, "Оптимизировать и играть", 26, 411, 338, 54),
     (102, "Google Play", 554, 411, 120, 54),
     (101, "Игра без фокуса", 374, 411, 170, 54),
     (103, "Путь MuMu", 14, 477, 110, 36),
@@ -370,7 +370,7 @@ impl Canvas {
                 517,
                 157,
                 "Ресурсы MuMu",
-                format!("{} ядра · {} ГБ", p.cores, p.gb),
+                if matches!(p.mode,Mode::Custom|Mode::Quality) {"Как в MuMu".into()} else {format!("{} ядра · {} ГБ", p.cores, p.gb)},
             ),
         ] {
             self.panel(x, 265, w, 76, 10, PANEL);
@@ -433,13 +433,13 @@ impl Canvas {
             self.panel(0, 0, w, h, 10, if down { 0x464351 } else { 0x292529 });
             let color = if disabled { DIM } else { 0xff8974 };
             let kind = if a.mode.get() == Mode::Turbo {
-                "Турбо"
+                "Макс. FPS"
             } else {
                 a.mode.get().label()
             };
             self.text(&format!("Цель · {kind}"), 15, 8, 145, 22, 14, 600, color);
             self.text(
-                &format!("{} FPS", a.system.borrow().profile.fps),
+                &if a.mode.get()==Mode::Custom { "MuMu".into() } else {format!("{} FPS", a.system.borrow().profile.fps)},
                 15,
                 28,
                 119,
@@ -549,7 +549,7 @@ impl App {
         }
         self.lock(hwnd, self.rx.borrow().is_some());
         let btn = GetDlgItem(hwnd, 108);
-        SetWindowTextW(btn, wide("Игра + фокус").as_ptr());
+        SetWindowTextW(btn, wide("Оптимизировать и играть").as_ptr());
         InvalidateRect(btn, null(), 0);
     }
     unsafe fn click(&self, hwnd: HWND, id: i32, after_binding: bool) {
@@ -567,7 +567,7 @@ impl App {
             self.graphics.set(new);
             let msg=match new {
                 Graphics::Keep=>"Графика останется как в MuMu. Для смены нажмите ещё раз.",
-                Graphics::Vulkan=>"Vulkan · Закройте MuMu и запустите «Игра + фокус». Ещё одно нажатие выберет DirectX.",
+                Graphics::Vulkan=>"Vulkan · Закройте MuMu и запустите «Оптимизировать и играть». Ещё одно нажатие выберет DirectX.",
                 Graphics::DirectX=>"DirectX · При запуске проверю поддержку в MuMu. Для возврата графики нажмите ещё раз.",
                 Graphics::Saved=>"При следующем запуске закрытого MuMu верну графику из копии. Остальные параметры задаёт профиль.",
             };
@@ -609,11 +609,15 @@ impl App {
             self.system.replace(platform::system(self.mode.get()));
             let text=match self.mode.get(){
                 Mode::Auto=>"Авто · исходное разрешение. На 59–60 Гц от сети выбор VSync учитывает замеры.",
-                Mode::Native=>"60 FPS без VSync от сети · исходное разрешение. Нажмите ещё раз для «Авто».",
+                Mode::Native=>"60 FPS без VSync от сети. Разрешение сохраняется.",
+                Mode::Stable60=>"Стабильные 60 · лимит 60 и VSync, без автоматического выбора синхронизации.",
+                Mode::Quality=>"Максимальное качество · оставляем разрешение и ресурсы MuMu, лимит 60.",
+                Mode::Eco=>"Экономичный · 30 FPS, два ядра, без ускорения Windows.",
+                Mode::Custom=>"Пользовательский · заданные в MuMu ядра, ОЗУ, графика и FPS остаются без изменений.",
                 Mode::Steady=>"Ровный · уменьшает лимит под частоту экрана. Нажмите ещё раз для 720p и 60 FPS.",
                 Mode::Fast=>"720p · 1280 × 720 с лимитом 60 FPS. Далее 648p.",
                 Mode::Balanced=>"648p · 1152 × 648, на 19% меньше пикселей, чем в 720p. Далее 90 FPS.",
-                Mode::Turbo=>"Цель 90 FPS. Закройте MuMu и нажмите «Игра + фокус», чтобы применить лимит.",
+                Mode::Turbo=>"Цель 90 FPS. Закройте MuMu и нажмите «Оптимизировать и играть», чтобы применить лимит.",
             };
             self.note(hwnd, text.into(), MINT);
             InvalidateRect(GetDlgItem(hwnd, 107), null(), 0);
@@ -737,7 +741,7 @@ impl App {
                         let _ = std::fs::write(dir.join("instance.txt"), instance.id());
                     }
                 }
-                if action == Action::Focus && out.game_ready {
+                if action == Action::Focus && out.game_ready && profile.mode != Mode::Eco {
                     let _ = tx.send(Status::Progress(
                         "Проверяю процесс игры и приоритет MuMu…".into(),
                     ));
@@ -783,7 +787,7 @@ impl App {
                                     }
                                     Ok(()) => self.note(
                                         hwnd,
-                                        "APK привязан. Теперь нажмите «Игра + фокус».".into(),
+                                        "APK привязан. Теперь нажмите «Оптимизировать и играть».".into(),
                                         MINT,
                                     ),
                                     Err(e) => self.note(hwnd, e, RED),
@@ -973,7 +977,7 @@ pub fn show() {
         let vm = platform::find();
         let found = vm.is_some();
         let msg = if found {
-            "«Игра + фокус» временно повышает приоритет MuMu и включает максимальную производительность от сети."
+            "«Оптимизировать и играть» временно повышает приоритет MuMu и включает максимальную производительность от сети."
         } else {
             "Выберите MuMuManager.exe из папки установленного MuMuPlayer. Обычно он лежит в nx_main или shell."
         };

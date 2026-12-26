@@ -29,6 +29,7 @@ const KEYS: [&str; 11] = [FPS, CPU, RAM, PERF, W, H, DPI, MODE, DYNAMIC, SYNC, R
 
 #[derive(Debug, Clone, Copy)]
 pub struct Profile {
+    pub mode: Mode,
     pub on_ac: bool,
     pub hz: u32,
     pub graphics: Graphics,
@@ -46,6 +47,10 @@ pub enum Mode {
     Balanced,
     Turbo,
     Native,
+    Stable60,
+    Quality,
+    Eco,
+    Custom,
 }
 impl Mode {
     pub fn next(self) -> Self {
@@ -55,7 +60,11 @@ impl Mode {
             Self::Fast => Self::Balanced,
             Self::Balanced => Self::Turbo,
             Self::Turbo => Self::Native,
-            Self::Native => Self::Auto,
+            Self::Native => Self::Stable60,
+            Self::Stable60 => Self::Quality,
+            Self::Quality => Self::Eco,
+            Self::Eco => Self::Custom,
+            Self::Custom => Self::Auto,
         }
     }
     pub fn label(self) -> &'static str {
@@ -66,6 +75,10 @@ impl Mode {
             Self::Balanced => "648p",
             Self::Turbo => "90 FPS",
             Self::Native => "Без VSync",
+            Self::Stable60 => "Стаб. 60",
+            Self::Quality => "Качество",
+            Self::Eco => "Эко",
+            Self::Custom => "Свой",
         }
     }
 }
@@ -79,26 +92,27 @@ pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Prof
         Mode::Steady => stable,
         Mode::Fast | Mode::Balanced => 60,
 
-        Mode::Auto | Mode::Native => 60,
+        Mode::Auto | Mode::Native | Mode::Stable60 | Mode::Quality | Mode::Custom => 60,
+        Mode::Eco => 30,
         Mode::Turbo => 90,
     };
     let resolution = match mode {
-        Mode::Auto | Mode::Turbo | Mode::Native => None,
-        Mode::Steady => Some((960, 540, 180)),
+        Mode::Auto | Mode::Turbo | Mode::Native | Mode::Steady | Mode::Stable60 | Mode::Quality | Mode::Custom | Mode::Eco => None,
         Mode::Fast => Some((1280, 720, 240)),
         Mode::Balanced => Some((1152, 648, 216)),
     };
     Profile {
+        mode,
         on_ac: !battery,
         hz,
         graphics: Graphics::Keep,
         vsync: match (battery, mode, hz) {
-            (false, Mode::Auto, 59 | 60) => Some(true),
+            (false, Mode::Auto, 59 | 60) | (_, Mode::Stable60, _) => Some(true),
             (false, Mode::Native | Mode::Turbo, _) => Some(false),
             _ => None,
         },
         fps,
-        cores: if cores >= 6 && !low { 4 } else { 2 },
+        cores: if mode != Mode::Eco && cores >= 6 && !low { 4 } else { 2 },
         gb: if low {
             2
         } else if ram_mb >= 11500 {
@@ -419,7 +433,16 @@ pub fn restore(m: &impl Manager, b: &Store) -> Res<String> {
 fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
     apply_profile(m, p, b, read(m)?)
 }
+fn managed_display(v: &Values) -> bool {
+    v.get(MODE).is_some_and(|s| s == "custom")
+        && [("960", "540", "180"), ("1280", "720", "240"), ("1152", "648", "216")]
+            .iter().any(|&(w,h,d)| [(W,w),(H,h),(DPI,d)].iter()
+                .all(|&(key, n)| v.get(key).is_some_and(|a| same(a,n))))
+}
 fn apply_profile(m: &impl Manager, p: Profile, b: &Store, old: Values) -> Res<String> {
+    if p.mode == Mode::Custom {
+        return Ok("Свой профиль · оставлены текущие настройки MuMu".into());
+    }
     let prior = if p.graphics != Graphics::Keep && b.file.exists() {
         snapshot(&b.file, &b.identity)?
     } else {
@@ -446,6 +469,9 @@ fn apply_profile(m: &impl Manager, p: Profile, b: &Store, old: Values) -> Res<St
         keys.iter()
             .all(|k| old.contains_key(*k) && saved.contains_key(*k))
     };
+    // Only undo a known launcher preset. A stale original.json must not
+    // replace a display the user changed in MuMu since the last session.
+    let display = if managed_display(&old) { &saved } else { &old };
     let mut groups = vec![
         (
             vec![
@@ -468,12 +494,17 @@ fn apply_profile(m: &impl Manager, p: Profile, b: &Store, old: Values) -> Res<St
             None => (
                 [W, H, DPI, MODE]
                     .into_iter()
-                    .map(|k| (k, saved.get(k).cloned().unwrap_or_default()))
+                    .map(|k| (k, display.get(k).cloned().unwrap_or_default()))
                     .collect(),
                 "исходное разрешение".into(),
             ),
         },
     ];
+    if p.mode == Mode::Quality {
+        // Leave the selected resource budget and display entirely to MuMu.
+        groups.clear();
+        active.push("качество и ресурсы MuMu".into());
+    }
     for (key, setting, name) in [
         (DYNAMIC, p.on_ac.then_some(false), "Дин. FPS"),
         (SYNC, p.vsync, "VSync"),
@@ -571,10 +602,9 @@ pub fn vm_pid(v: &Value, instance: Instance) -> Option<u32> {
     {
         return None;
     }
-    field(v, "headless_pid")?
-        .parse()
-        .ok()
-        .filter(|pid| *pid > 0)
+    ["headless_pid", "vm_pid", "vmm_pid"].iter().find_map(|k| {
+        field(v,k)?.parse::<u32>().ok().filter(|pid| *pid > 0)
+    })
 }
 fn game_file(instance: Instance) -> String {
     format!("game-{}.txt", instance.id())
@@ -773,7 +803,7 @@ pub fn run(
         let mut selected = p;
         let current = read(m)?;
         let learned =
-            action == Action::Focus && pace::prefer_unsynced(root, path, m, p, &store, &current);
+            action == Action::Focus && p.mode == Mode::Auto && pace::prefer_unsynced(root, path, m, p, &store, &current);
         if learned {
             selected.vsync = Some(false);
         }

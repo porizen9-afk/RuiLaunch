@@ -39,6 +39,7 @@ impl Graphics {
         for key in [
             "options",
             "values",
+            "option_values",
             "optional_values",
             "choices",
             "enums",

@@ -169,8 +169,10 @@ fn partial_change_rolled_back() {
         file: d.0.join("test.json"),
         identity: "a".into(),
     };
-    let result = optimize(&v, plan(4, 7580, false, 60, Mode::Steady), &b).unwrap();
-    assert!(!result.contains("960"));
+    let mut profile = plan(4, 7580, false, 60, Mode::Steady);
+    profile.resolution = Some((1280,720,240));
+    let result = optimize(&v, profile, &b).unwrap();
+    assert!(!result.contains("1280"));
     let actual = read(&v).unwrap();
     assert_eq!(actual[W], "1920.00000");
     assert_eq!(actual[MODE], "tablet.1");
@@ -267,7 +269,7 @@ fn upgrade_restores_display_only() {
     };
     let before = read(&v).unwrap();
     for (mode, width) in [
-        (Mode::Steady, "960"),
+        (Mode::Steady, "1920.00000"),
         (Mode::Balanced, "1152"),
         (Mode::Auto, "1920.00000"),
     ] {
@@ -299,7 +301,7 @@ fn optional_ninety() {
     let p = plan(6, 7580, false, 60, Mode::Balanced.next());
     assert_eq!((p.fps, p.resolution), (90, None));
     assert_eq!(Mode::Turbo.next(), Mode::Native);
-    assert_eq!(Mode::Native.next(), Mode::Auto);
+    assert_eq!(Mode::Native.next(), Mode::Stable60);
 }
 
 #[test]
@@ -596,7 +598,7 @@ fn graphics_is_optional_and_upgrades_an_old_backup() {
     v.calls.borrow_mut().clear();
     assert!(optimize(&v, p, &store).is_err());
     assert!(v.calls.borrow().iter().all(|c| !c.contains("-val")));
-    v.cfg.borrow_mut()["meta"] = json!({"renderer_mode":{"values":["vk","dx11"]}});
+    v.cfg.borrow_mut()["meta"] = json!({"renderer_mode":{"option_values":["vk","dx11"]}});
     optimize(&v, p, &store).unwrap();
     assert_eq!(read(&v).unwrap()[RENDER], "vk");
     assert_eq!(read(&v).unwrap()[W], original[W]);
@@ -723,4 +725,21 @@ fn learns_only_with_matching_measurements_and_restores() {
     run(&v, &d.0, "manager.exe", p, Action::Restore, |_| {}).unwrap();
     assert_eq!(read(&v).unwrap()[SYNC], "1");
     assert!(!d.0.join("pace-0.json").exists());
+}
+
+#[test]
+fn keep_actual_display_and_accept_nx_vm_pid() {
+    let v = vm();
+    let dir = folder("nx_display");
+    let store = Store {file: dir.0.join("original.json"), identity:"m".into()};
+    optimize(&v, plan(6,7561,false,60,Mode::Auto), &store).unwrap();
+    v.cfg.borrow_mut()[W]=json!("1600.000000");
+    v.cfg.borrow_mut()[H]=json!("900.000000");
+    for mode in [Mode::Auto,Mode::Steady,Mode::Eco,Mode::Stable60,Mode::Quality,Mode::Turbo] {
+        let p=plan(6,7561,false,60,mode);
+        assert!(p.resolution.is_none());
+        optimize(&v,p,&store).unwrap();
+        assert_eq!(read(&v).unwrap()[W],"1600.000000");
+    }
+    assert_eq!(vm_pid(&json!({"index":0,"is_process_started":true,"vm_pid":19,"pid":25}),Instance::Main),Some(19));
 }
