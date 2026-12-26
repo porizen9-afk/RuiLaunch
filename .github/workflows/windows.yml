@@ -27,11 +27,14 @@ jobs:
       - name: Check formatting
         shell: pwsh
         run: |
-          cargo fmt --all -- --check
+          cargo fmt --all -- --check > $null
           if ($LASTEXITCODE) {
             cargo fmt --all
             git diff --output=format.patch
-            Write-Output ("FMT_PATCH " + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/format.patch")))
+            $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/format.patch"))
+            for ($offset=0; $offset -lt $encoded.Length; $offset+=4096) {
+              Write-Output ("FMT_PART " + $encoded.Substring($offset,[Math]::Min(4096,$encoded.Length-$offset)))
+            }
             git restore --worktree -- src build.rs
             Write-Warning 'Apply rustfmt before merging'
           }

@@ -23,7 +23,7 @@ pub fn text(bytes: &[u8], index: &str) -> String {
     });
     let Some(data) = parsed else { return source };
     let mut node = &data;
-    for _ in 0..5 {
+    for _ in 0..8 {
         if let Some(s) = node.as_str() {
             return s.into();
         }
@@ -48,7 +48,7 @@ pub fn text(bytes: &[u8], index: &str) -> String {
             return String::new();
         }
         match [
-            index, "data", "stdout", "output", "result", "out", "response",
+            index, "data", "stdout", "output", "result", "out", "response", "content", "cmd_output",
         ]
         .iter()
         .find_map(|k| node.get(*k))
@@ -62,10 +62,15 @@ pub fn text(bytes: &[u8], index: &str) -> String {
 
 // Do not feed arbitrary display labels into a shell. Only accept simple,
 // fully qualified Android SurfaceView names for the game's own package.
-pub fn layer<'a>(lines: &'a str, package: &str) -> Option<&'a str> {
-    lines
+pub fn layers<'a>(lines: &'a str, package: &str) -> Vec<&'a str> {
+    let mut found:Vec<_> = lines
         .lines()
         .map(str::trim)
+        .filter_map(|s| {
+            let at=s.find("SurfaceView")?;
+            let (prefix, name)=s.split_at(at);
+            prefix.bytes().all(|c|c.is_ascii_digit()||b"# :[]".contains(&c)).then_some(name)
+        })
         .filter(|s| {
             if s.len() > 220
                 || !s
@@ -85,7 +90,17 @@ pub fn layer<'a>(lines: &'a str, package: &str) -> Option<&'a str> {
             };
             rest.starts_with('/') || rest.starts_with(']') || rest.starts_with(')')
         })
-        .max_by_key(|s| (s.contains("(BLAST)"), !s.contains("Background")))
+        .filter(|s|!s.contains("Background"))
+        .take(32).collect();
+    found.sort_by_key(|s|std::cmp::Reverse((s.contains("(BLAST)"),s.rsplit_once('#').and_then(|(_,n)|n.parse::<u64>().ok()).unwrap_or_default())));
+    found.dedup();
+    found.truncate(4);
+    found
+}
+
+#[cfg(test)]
+fn layer<'a>(lines: &'a str, package: &str) -> Option<&'a str> {
+    layers(lines,package).first().copied()
 }
 
 #[derive(Default)]
@@ -93,10 +108,63 @@ pub struct Frames {
     #[cfg(windows)]
     pub reason: &'static str,
     last: Option<u64>,
+    pub interrupted: bool,
     intervals: Vec<(u32, u64)>,
 }
 
+#[derive(Clone,Default)]
+pub struct Chart {
+    pub bars:Vec<f64>,
+    pub recent:Option<f64>,
+    pub mean:Option<f64>,
+    pub peak:f64,
+    pub stalls:usize,
+    pub low:Option<f64>,
+    pub tail:Option<f64>,
+}
+impl Chart {
+    pub fn lows(&self)->String {
+        let show=|v:Option<f64>|v.map(|n|format!("{n:.1}")).unwrap_or_else(||"н/д".into());
+        format!("1% Low {}   ·   0.1% Low {}",show(self.low),show(self.tail))
+    }
+}
 impl Frames {
+    pub fn len(&self)->usize {self.intervals.len()}
+    pub fn has_data(&self)->bool {self.last.is_some()}
+    pub fn resume(&mut self,mut fresh:Self) {
+        self.last=fresh.last;
+        self.intervals.append(&mut fresh.intervals);
+    }
+    pub fn reset_layer(&mut self){
+        if self.len()>0 {self.interrupted=true;}
+        self.last=None;
+    }
+    pub fn chart(&self)->Chart {
+        let mut out=Chart::default();
+        let Some((mean,_,_))=self.summary() else {return out};
+        out.mean=Some(mean);
+        let mut ns:Vec<_>=self.intervals.iter().map(|&(_,dt)|dt).collect();
+        let mut sum=0u64;
+        let mut count=0;
+        for &(sec,dt) in self.intervals.iter().rev(){
+            if Some(sec)!=self.intervals.last().map(|v|v.0)||sum>=1_000_000_000 {break}
+            sum=sum.saturating_add(dt);
+            count+=1;
+        }
+        if count>=5 && sum>=250_000_000 {out.recent=Some(count as f64*1e9/sum as f64);}
+        out.bars=ns.chunks(ns.len().div_ceil(96)).map(|chunk|*chunk.iter().max().unwrap() as f64/1e6).collect();
+        out.stalls=ns.iter().filter(|&&v|v>=50_000_000).count();
+        ns.sort_unstable_by(|a,b|b.cmp(a));
+        out.peak=ns[0] as f64/1e6;
+        let low=|divider| {
+            if ns.len()<divider {return None}
+            let n=ns.len().div_ceil(divider);
+            Some(1e9*n as f64/ns[..n].iter().map(|v|*v as f64).sum::<f64>())
+        };
+        out.low=low(100);
+        out.tail=low(1000);
+        out
+    }
     pub fn record(&mut self, sec: u32, raw: &str) {
         let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
         // SurfaceFlinger returns refresh period and three timestamps per row.
@@ -148,13 +216,13 @@ impl Frames {
         s
     }
     pub fn pacing(&self) -> Option<(f64, f64, f64)> {
-        // Five rolling SurfaceFlinger windows are sampled during diagnostics.
+        // Require samples in four separate five-second periods.
         // Skip single bursts, paused activities and interrupted runs.
-        if self.intervals.len() < 240
+        if self.interrupted || self.intervals.len() < 240
             || self.intervals.iter().any(|&(_, dt)| dt > 1_000_000_000)
-            || [5, 10, 15, 20, 25]
+            || [1u32, 6, 11, 16, 21]
                 .iter()
-                .filter(|&&t| self.intervals.iter().filter(|&&(s, _)| s == t).count() >= 40)
+                .filter(|&&t| self.intervals.iter().filter(|&&(s, _)| (t..t+5).contains(&s)).count() >= 40)
                 .count()
                 < 4
         {
@@ -178,7 +246,9 @@ impl Frames {
         } else {
             String::new()
         };
-        Some(format!("{tail}интервалы от 25 мс — {slow} из {count}. Это выборки Android, часть кадров между замерами пропущена.\r\n"))
+        let chart=self.chart();
+        let extra=format!("{} · пик {:.2} мс · интервалы от 50 мс {}\r\n",chart.lows(),chart.peak,chart.stalls);
+        Some(format!("{extra}{tail}интервалы от 25 мс — {slow} из {count}. Это выборки Android, часть кадров между замерами пропущена.\r\n"))
     }
     pub fn summary(&self) -> Option<(f64, f64, usize)> {
         if self.intervals.len() < 20 {
@@ -288,4 +358,26 @@ mod tests {
         f.record(20, &dump(100, 80, 25_000_000));
         assert_eq!(f.summary(), Some((40., 25., 40)));
     }
+}
+
+#[test]
+fn nx_prefers_latest_exact_blast_and_never_chains_commands() {
+    let names = "SurfaceView[com.br.top.evil/.Game](BLAST)#9\n#12: SurfaceView[com.br.top/.Game](BLAST)#12\nSurfaceView[com.br.top/.Game](BLAST)#1\nSurfaceView[com.br.top/.Game] | sh";
+    let items = layers(names,"com.br.top");
+    assert_eq!(items.len(),2);
+    assert!(items[0].ends_with("#12"));
+}
+#[test]
+fn slowest_tail_is_weighted_by_elapsed_time() {
+    let mut f=Frames{intervals:vec![(1,16_000_000);999],..Default::default()};
+    assert!(f.chart().tail.is_none());
+    f.intervals.push((2,100_000_000));
+    let c=f.chart();
+    assert_eq!(c.tail,Some(10.));
+    assert_eq!(c.stalls,1);
+    assert_eq!(c.peak,100.);
+    assert!((c.low.unwrap()-1e10/244e6).abs()<0.001);
+    assert!(c.bars.contains(&100.));
+    f.reset_layer();
+    assert!(f.pacing().is_none());
 }

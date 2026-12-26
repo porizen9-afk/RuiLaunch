@@ -857,7 +857,7 @@ pub fn run(
                     return Err("MuMu сообщил об ошибке запуска. Проверьте его окно.".into());
                 }
                 if flag(&status, "is_android_started") == Some(true) {
-                    if optimize_launch && action == Action::Game {
+                    if optimize_launch && action == Action::Game && p.mode != Mode::Eco {
                         if let Some(pid) =
                             field(&status, "headless_pid").and_then(|v| v.parse::<u32>().ok())
                         {

@@ -46,6 +46,7 @@ enum Status {
     Bind(Res<String>, Instance, Option<i32>),
     Focused(platform::Focus, String),
     Progress(String),
+    Plot(crate::frames::Chart),
     Done(Res<Outcome>),
 }
 struct App {
@@ -56,6 +57,7 @@ struct App {
     dpi: i32,
     vm: RefCell<Option<PathBuf>>,
     system: RefCell<System>,
+    chart: RefCell<crate::frames::Chart>,
     msg: RefCell<String>,
     color: Cell<u32>,
     rx: RefCell<Option<Receiver<Status>>>,
@@ -318,6 +320,22 @@ impl Canvas {
             DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
         );
         self.banner(a.instance.get());
+        let c=a.chart.borrow();
+        if let Some(avg)=c.mean {
+            self.panel(302,61,372,153,12,0x191c24);
+            let now=c.recent.map(|n|format!("Сейчас {n:.1}")).unwrap_or_else(||"Итог".into());
+            self.text(&format!("Android  /  {now}  ·  среднее {avg:.1} FPS"),315,66,351,26,15,700,WHITE);
+            self.text(&c.lows(),315,91,352,21,13,500,MINT);
+            self.fill(316,115,342,58,0x10131a);
+            for (i,&ms) in c.bars.iter().enumerate() {
+                let x=316+(i*342/c.bars.len()) as i32;
+                let w=(((i+1)*342/c.bars.len()) as i32+316-x-1).max(1);
+                let high=(ms.min(67.)*0.85).ceil() as i32;
+                self.fill(x,173-high,w,high.max(1),if ms>=50.{RED}else if ms>=25.{0xffb55e}else{MINT});
+            }
+            self.fill(316,159,342,1,0x626979);
+            self.text(&format!("Кадр, мс   /   пик {:.1}   ·   ≥50 мс  ×{}",c.peak,c.stalls),315,177,351,27,14,500,WHITE);
+        }
         let p = sys.profile;
         let enabled = a.focus.borrow().is_some();
         let tagline = if enabled {
@@ -480,9 +498,7 @@ impl Canvas {
             0x818a99
         } else if primary {
             0x141418
-        } else if id == 101 {
-            WHITE
-        } else if id == 102 {
+        } else if matches!(id,101|102) {
             WHITE
         } else {
             DIM
@@ -587,6 +603,7 @@ impl App {
             } else {
                 Instance::Main
             };
+            self.chart.replace(Default::default());
             self.instance.set(new);
             self.graphics.set(Graphics::Keep);
             InvalidateRect(GetDlgItem(hwnd, 112), null(), 0);
@@ -645,6 +662,7 @@ impl App {
             return;
         }
         if id == 106 {
+            self.chart.replace(Default::default());
             let selected = self.vm.borrow().clone();
             let focus = self.focus.borrow().is_some();
             let target = self.system.borrow().profile.fps;
@@ -658,7 +676,7 @@ impl App {
             std::thread::spawn(move || {
                 let result = platform::probe(selected, instance, focus, target, |s| {
                     let _ = tx.send(Status::Progress(s.into()));
-                });
+                }, |c| { let _=tx.send(Status::Plot(c)); });
                 let _ = tx.send(Status::Done(result.map(|message| Outcome {
                     message,
                     game_ready: false,
@@ -764,6 +782,10 @@ impl App {
             match res {
                 Err(TryRecvError::Empty) => return,
                 Ok(Status::Progress(s)) => self.note(hwnd, s, MINT),
+                Ok(Status::Plot(c)) => {
+                    self.chart.replace(c);
+                    InvalidateRect(hwnd,null(),0);
+                }
                 done => {
                     KillTimer(hwnd, 1);
                     self.rx.replace(None);
@@ -997,6 +1019,7 @@ pub fn show() {
             dpi,
             vm: RefCell::new(vm),
             system: RefCell::new(platform::system(Mode::Auto)),
+            chart: RefCell::new(Default::default()),
             msg: RefCell::new(msg.into()),
             color: Cell::new(if found { MINT } else { 0xffb55e }),
             rx: RefCell::new(None),
