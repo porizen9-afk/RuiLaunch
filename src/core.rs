@@ -183,7 +183,7 @@ pub fn parse(raw: &[u8], instance: Instance) -> Res<Value> {
     let s = if raw.starts_with(&[0xff, 0xfe]) {
         unicode = String::from_utf16_lossy(
             &raw[2..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect::<Vec<_>>(),
         );
@@ -269,6 +269,13 @@ fn read(m: &impl Manager) -> Res<Values> {
         return Err("MuMu не отдал текущий лимит FPS. Настройки не изменены.".into());
     }
     Ok(out)
+}
+pub fn profile_key(m:&impl Manager)->Res<Value>{
+    let settings=read(m)?;
+    if KEYS.iter().any(|key|!settings.contains_key(*key)){
+        return Err("Для сравнения нужна полная конфигурация MuMu.".into())
+    }
+    Ok(json!(settings))
 }
 fn same(a: &str, b: &str) -> bool {
     a == b || matches!((a.parse::<f64>(),b.parse::<f64>()),(Ok(x),Ok(y)) if (x-y).abs()<0.0001)
@@ -733,7 +740,7 @@ pub struct Session {
     pub vm: Option<u32>,
     pub player: Option<(u32, usize)>,
 }
-fn session_ids(v: &Value, instance: Instance) -> Session {
+pub fn session_ids(v: &Value, instance: Instance) -> Session {
     if flag(v, "is_process_started") != Some(true)
         || field(v, "index").is_some_and(|x| x != instance.id())
     {

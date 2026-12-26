@@ -1,4 +1,6 @@
 mod android;
+mod display;
+pub mod experiment;
 mod metrics;
 mod qos;
 use crate::core::{parse, plan, Instance, Manager, Mode, Profile, Res};
@@ -380,6 +382,7 @@ pub fn probe(
     target: u32,
     progress: impl Fn(&str),
     plot: impl Fn(crate::frames::Chart),
+    measured:impl FnOnce(&crate::frames::Frames),
 ) -> Res<String> {
     use windows_sys::Win32::System::{
         Performance::*,
@@ -479,6 +482,8 @@ pub fn probe(
         }
     }
     let (tx,rx)=std::sync::mpsc::channel();
+    let host_path=selected.clone();
+    let display=thread::spawn(move||display::measure(host_path,instance));
     let android = thread::spawn(move || android::sample_game(selected, instance,tx));
     let mut prev = times();
     if let Some(machine) = &mut vm {
@@ -492,10 +497,7 @@ pub fn probe(
     for (id,_) in &processors {rows[0].push_str(&format!(",cpu_{id}_pct"))}
     let mut gpu_max=None::<f64>;
     for n in 1..=30 {
-        progress(&format!(
-            "Проверка ПК · {} с. Переключитесь в игру и проедьте обычный маршрут.",
-            31 - n
-        ));
+
         thread::sleep(Duration::from_secs(1));
         let next = times();
         let cpu = prev.zip(next).and_then(|((i, t), (j, v))| {
@@ -576,7 +578,7 @@ pub fn probe(
         if let Some(g)=sample.gpu {gpu_max=Some(gpu_max.unwrap_or_default().max(g))}
         progress(&format!("Замер {n}/30   ·   ЦП {}%   ·   GPU MuMu {}%   ·   свободно {} МБ",show(cpu.map(f64::from)),show(sample.gpu),show(free.map(|v|v as f64))));
         let (ac, best) = crate::power::win::status();
-        if ac != Some(true) || sample.boosted == Some(false) {
+        if ac != Some(true) {
             trial = None;
         }
         rows.push(format!(
@@ -606,6 +608,8 @@ pub fn probe(
     }
     let dir = root()?;
     let frames = android.join().unwrap_or_default();
+    let display=display.join().unwrap_or_else(|_|"Ошибка потока ETW".into());
+    measured(&frames);
     let mut final_chart=frames.chart();
     final_chart.recent=None;
     plot(final_chart);
@@ -657,7 +661,7 @@ pub fn probe(
     fs::create_dir_all(&dir).map_err(|_| "Не удалось создать папку отчётов.")?;
     for (name, data) in [
         ("frames.csv", frames.csv()),
-        ("result.txt", report),
+        ("result.txt",format!("{report}Вывод окна MuMu (ETW) · {display}\r\n")),
         ("load.csv", rows.join("\r\n")),
     ] {
         let path = dir.join(name);
@@ -671,7 +675,7 @@ pub fn probe(
         return Ok(format!("{rendered} · графика {graphics}\n{hint}"));
     }
     Ok(format!(
-        "{rendered}  ·  {cap_text}\nЦП {cpu}  ·  {logical}  ·  Диск {d}  ·  Доступно от {ram}"
+        "{rendered}  ·  {cap_text}\nЦП {cpu} · GPU {gpu} · от {ram} · Окно MuMu {display}"
     ))
 }
 
@@ -979,7 +983,7 @@ fn try_priority(handle: &std::os::windows::io::OwnedHandle) -> Option<Priority> 
     let guard = Priority(copy.into_raw_handle() as isize);
     guard.active().then_some(guard)
 }
-pub fn focus(m: Exe) -> Res<Focus> {
+pub fn focus(m: Exe,auto:bool) -> Res<Focus> {
     let ids = crate::core::session(&m)?;
     let vm = ids.vm.and_then(|pid| qos::verified(&m, pid, None));
     let player = ids
@@ -1004,7 +1008,7 @@ pub fn focus(m: Exe) -> Res<Focus> {
             }
         }
     }
-    let power = root().ok().map(|dir| {
+    let power = root().ok().filter(|dir|!auto||experiment::use_best(&m,dir)).map(|dir| {
         crate::power::Boost::start(crate::power::win::Windows, dir.join("power-ac.txt"))
     });
     Ok(Focus {

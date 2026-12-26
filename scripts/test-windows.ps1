@@ -24,7 +24,7 @@ try {
   } while ($p.MainWindowHandle -eq 0 -and (Get-Date) -lt $until)
   $hwnd = $p.MainWindowHandle
   if (!$hwnd -or $p.MainWindowTitle -notmatch 'RuiLaunch' -or !$p.Responding) { throw 'No responsive launcher' }
-  101..112 | ForEach-Object {
+  101..113 | ForEach-Object {
     if ([WindowCheck]::GetDlgItem($hwnd,$_) -eq [IntPtr]::Zero) { throw "Missing control $_" }
   }
   $title=$p.MainWindowTitle
@@ -41,6 +41,9 @@ try {
   $rows=@(Import-Csv $diag)
   $text = Join-Path $env:LOCALAPPDATA 'RuiLaunch/result.txt'
   if (!(Test-Path $text) -or (Get-Content $text -Raw) -notmatch '90 FPS') {throw 'Expected summary report'}
+  foreach ($metric in 'disk_latency_ms','pagefile_pct','cpu_perf_pct','pages_input_sec','shared_gpu_mb','thread_id','thread_pct','vm_pid','cpu_0_pct') {
+    if ($metric -notin $rows[0].PSObject.Properties.Name) { throw "Missing $metric" }
+  }
   foreach ($column in 'cpu_mhz','page_reads_per_sec') {
     if ($column -notin $rows[0].PSObject.Properties.Name) { throw "Missing $column" }
     $values = @($rows | Where-Object { $_.$column -ne '' })
@@ -57,7 +60,7 @@ try {
   if (!$p.Responding) { throw 'Window froze' }
   $logical = @($rows | Where-Object { $_.max_logical_cpu_percent -match '^([0-9]{1,2}|100)$' -and $_.logical_cpu_id -match '^[0-9]+$' })
   if ($logical.Count -lt 1) {throw 'No logical CPU data'}
-  $summary = [ordered]@{title=$title;windows=$true;controls=12;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
+  $summary = [ordered]@{title=$title;windows=$true;controls=13;working_set_bytes=$rss;duplicate_prevented=$true;samples=$rows.Count;real_mumu_tested=$false}
   $summary | ConvertTo-Json | Tee-Object -FilePath (Join-Path $report.FullName 'result.json')
 } finally {
   if (!$p.HasExited) {

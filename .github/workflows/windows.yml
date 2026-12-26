@@ -44,6 +44,16 @@ jobs:
       - name: Check window, single instance and 30-second system monitor
         run: ./scripts/test-windows.ps1
         shell: pwsh
+      - name: Verify the official PresentMon CLI and its notices
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path target/presentmon -Force | Out-Null
+          Invoke-WebRequest 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe' -OutFile target/presentmon/PresentMon.exe
+          if ((Get-FileHash target/presentmon/PresentMon.exe).Hash -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a') { throw 'PresentMon digest mismatch' }
+          foreach ($file in 'LICENSE.txt','THIRD_PARTY.txt') {
+            Invoke-WebRequest "https://raw.githubusercontent.com/GameTechDev/PresentMon/95d0312ab564d89f4b98278a3501ba347259f6cb/$file" -OutFile "target/presentmon/$file"
+          }
+          & ./target/presentmon/PresentMon.exe --version
       - name: Prepare and verify portable archive
         run: python scripts/package.py target/release/RuiLaunch.exe
       - name: Upload Windows build

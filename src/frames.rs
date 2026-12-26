@@ -8,7 +8,7 @@ pub fn text(bytes: &[u8], index: &str) -> String {
     let source = if bytes.starts_with(&[255, 254]) {
         String::from_utf16_lossy(
             &bytes[2..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect::<Vec<_>>(),
         )
@@ -299,8 +299,7 @@ mod tests {
     }
     #[test]
     fn no_tuning_from_one_frame_window() {
-        let mut frames = Frames::default();
-        frames.intervals = vec![(5, 16_666_667); 250];
+        let mut frames = Frames{intervals:vec![(5,16_666_667);250],..Default::default()};
         assert_eq!(frames.pacing(), None);
         frames.intervals = (0..250).map(|i| (5 * (i / 50 + 1), 16_666_667)).collect();
         assert!(frames.pacing().is_some());

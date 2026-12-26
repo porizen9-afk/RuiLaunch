@@ -25,6 +25,14 @@ digest = hashlib.sha256(raw).hexdigest()
 dest = out / 'RuiLaunch-Win64.zip'
 with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     z.writestr('RuiLaunch.exe', raw)
+    pm = root / 'target' / 'presentmon'
+    if pm.exists():
+        cli = (pm / 'PresentMon.exe').read_bytes()
+        assert hashlib.sha256(cli).hexdigest() == '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a'
+        z.writestr('tools/PresentMon.exe', cli)
+        for notice in ['LICENSE.txt', 'THIRD_PARTY.txt']:
+            assert (pm / notice).stat().st_size > 100
+            z.write(pm / notice, 'licenses/PresentMon/' + notice)
     z.writestr('SHA256SUMS.txt', digest+'  RuiLaunch.exe\r\n')
     guide = (root / 'README.md').read_text(encoding='utf8')
     z.writestr('START-RU.txt', guide.replace('\n','\r\n').encode('utf-8-sig'))

@@ -28,9 +28,10 @@ const RED: u32 = 0xff5948;
 const MINT: u32 = 0x55e6bd;
 const WW: i32 = 700;
 const HH: i32 = 532;
-const IDS: [(i32, &str, i32, i32, i32, i32); 12] = [
+const IDS: [(i32, &str, i32, i32, i32, i32); 13] = [
     (112, "Графика", 206, 265, 146, 76),
     (111, "Отчёты", 574, 10, 100, 36),
+    (113, "Автотест", 436, 10, 123, 36),
     (108, "Оптимизировать и играть", 26, 411, 338, 54),
     (102, "Google Play", 554, 411, 120, 54),
     (101, "Игра без фокуса", 374, 411, 170, 54),
@@ -39,7 +40,7 @@ const IDS: [(i32, &str, i32, i32, i32, i32); 12] = [
     (104, "Без изменений", 263, 477, 137, 36),
     (105, "Вернуть профиль", 532, 477, 157, 36),
     (106, "Замер и FPS", 401, 477, 130, 36),
-    (109, "MuMu № 0", 260, 10, 180, 36),
+    (109, "MuMu № 0", 224, 10, 180, 36),
     (107, "Режим", 26, 265, 170, 76),
 ];
 enum Status {
@@ -121,6 +122,8 @@ impl Canvas {
             .collect();
         Polygon(self.0, points.as_ptr(), points.len() as i32);
     }
+    // Coordinate primitives mirror the native GDI drawing interface.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn label(
         &self,
         s: &str,
@@ -169,6 +172,7 @@ impl Canvas {
         SelectObject(self.0, old);
         DeleteObject(f);
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn text(&self, s: &str, x: i32, y: i32, w: i32, h: i32, sz: i32, wt: i32, c: u32) {
         self.label(s, x, y, w, h, sz, wt, c, DT_SINGLELINE | DT_VCENTER)
     }
@@ -310,9 +314,9 @@ impl Canvas {
             } else {
                 "От сети"
             },
-            444,
-            12,
-            116,
+            172,
+            227,
+            98,
             32,
             14,
             600,
@@ -366,9 +370,9 @@ impl Canvas {
         );
         self.label(
             &hardware,
-            180,
+            276,
             228,
-            493,
+            397,
             29,
             14,
             400,
@@ -472,7 +476,7 @@ impl Canvas {
             }
             return;
         }
-        if primary || id == 102 || id == 101 || id == 109 || id == 111 || down {
+        if primary || id == 102 || id == 101 || id == 109 || id == 111 || id==113 || down {
             self.panel(
                 0,
                 0,
@@ -540,7 +544,7 @@ impl App {
                 GetDlgItem(window, id),
                 (!busy
                     && (id != 105 || exists)
-                    && (!matches!(id, 101 | 103 | 109 | 110 | 112)
+                    && (!matches!(id, 101 | 103 | 109 | 110 | 112 | 113)
                         || self.focus.borrow().is_none())) as i32,
             );
         }
@@ -661,12 +665,16 @@ impl App {
             });
             return;
         }
-        if id == 106 {
+        if id == 106 || id==113 {
+            let auto=id==113;
+            if auto && (self.focus.borrow().is_some() || MessageBoxW(hwnd,
+                wide("Оставьте игру открытой в одной сцене. Два замера по 30 секунд сравнят обычное и максимальное питание от сети. В конце верну режим Windows. Начать?").as_ptr(),
+                wide("Автотест питания • 60 FPS").as_ptr(), MB_YESNO|MB_ICONQUESTION)!=IDYES) {return}
             self.chart.replace(Default::default());
             let selected = self.vm.borrow().clone();
             let focus = self.focus.borrow().is_some();
             let target = self.system.borrow().profile.fps;
-            if focus {
+            if focus || auto {
                 ShowWindow(hwnd, SW_MINIMIZE);
             }
             let (tx, rx) = channel();
@@ -674,9 +682,11 @@ impl App {
             self.lock(hwnd, true);
             SetTimer(hwnd, 1, 150, None);
             std::thread::spawn(move || {
-                let result = platform::probe(selected, instance, focus, target, |s| {
-                    let _ = tx.send(Status::Progress(s.into()));
-                }, |c| { let _=tx.send(Status::Plot(c)); });
+                let note=|s:&str| {let _=tx.send(Status::Progress(s.into()));};
+                let draw=|c| {let _=tx.send(Status::Plot(c));};
+                let result=if auto {
+                    selected.ok_or_else(||"Выберите путь MuMu.".to_string()).and_then(|path|platform::experiment::compare(path,instance,note,draw))
+                }else{platform::probe(selected,instance,focus,target,note,draw,|_|{})};
                 let _ = tx.send(Status::Done(result.map(|message| Outcome {
                     message,
                     game_ready: false,
@@ -763,7 +773,7 @@ impl App {
                     let _ = tx.send(Status::Progress(
                         "Проверяю процесс игры и приоритет MuMu…".into(),
                     ));
-                    let guard = platform::focus(manager)
+                    let guard = platform::focus(manager,profile.mode==Mode::Auto)
                         .map_err(|e| format!("Игра запущена без фокуса. {e}"))?;
                     Ok(Status::Focused(guard, out.message))
                 } else {

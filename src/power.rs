@@ -60,6 +60,7 @@ impl<T: Modes> Boost<T> {
         }
         session
     }
+    pub fn owns_mode(&self)->bool { self.prior.is_some() }
     pub fn poll(&mut self) {
         if self.prior.is_some() && !self.api.on_ac() {
             self.restore();
@@ -134,7 +135,7 @@ pub mod win {
             }
             let get = GetProcAddress(dll, c"PowerGetUserConfiguredACPowerMode".as_ptr().cast())?;
             let set = GetProcAddress(dll, c"PowerSetUserConfiguredACPowerMode".as_ptr().cast())?;
-            Some((transmute::<_, Getter>(get), transmute::<_, Setter>(set)))
+            Some((transmute::<unsafe extern "system" fn()->isize, Getter>(get), transmute::<unsafe extern "system" fn()->isize, Setter>(set)))
         })
     }
     pub fn status() -> (Option<bool>, Option<bool>) {
