@@ -349,11 +349,22 @@ impl Manager for Exe {
             .unwrap_or_else(|| crate::core::BLACK.into())
     }
     fn foreground(&self) -> Option<String> {
-        (0..3).find_map(|style|crate::core::activity_package(&self.android(style,"dumpsys activity activities")?).map(str::to_owned))
+        (0..3).find_map(|style| {
+            crate::core::activity_package(&self.android(style, "dumpsys activity activities")?)
+                .map(str::to_owned)
+        })
     }
 
-    fn installed(&self,pkg:&str)->bool {
-        crate::core::valid_package(pkg) && (0..3).any(|style|self.android(style,&format!("pm path {pkg}")).is_some_and(|s|s.lines().map(str::trim).any(|line|line.starts_with("package:/") && line.ends_with(".apk"))))
+    fn installed(&self, pkg: &str) -> bool {
+        crate::core::valid_package(pkg)
+            && (0..3).any(|style| {
+                self.android(style, &format!("pm path {pkg}"))
+                    .is_some_and(|s| {
+                        s.lines()
+                            .map(str::trim)
+                            .any(|line| line.starts_with("package:/") && line.ends_with(".apk"))
+                    })
+            })
     }
     fn instance(&self) -> Instance {
         self.1
@@ -382,7 +393,7 @@ pub fn probe(
     target: u32,
     progress: impl Fn(&str),
     plot: impl Fn(crate::frames::Chart),
-    measured:impl FnOnce(&crate::frames::Frames),
+    measured: impl FnOnce(&crate::frames::Frames),
 ) -> Res<String> {
     use windows_sys::Win32::System::{
         Performance::*,
@@ -481,10 +492,10 @@ pub fn probe(
             PdhCollectQueryData(q);
         }
     }
-    let (tx,rx)=std::sync::mpsc::channel();
-    let host_path=selected.clone();
-    let display=thread::spawn(move||display::measure(host_path,instance));
-    let android = thread::spawn(move || android::sample_game(selected, instance,tx));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host_path = selected.clone();
+    let display = thread::spawn(move || display::measure(host_path, instance));
+    let android = thread::spawn(move || android::sample_game(selected, instance, tx));
     let mut prev = times();
     if let Some(machine) = &mut vm {
         machine.sample(prev.map(|t| t.1), false);
@@ -494,10 +505,11 @@ pub fn probe(
         "second,cpu_percent,available_mb,disk_busy_percent,launcher_working_set_kib,max_logical_cpu_percent,logical_cpu_id,mumu_cpu_percent,mumu_working_set_mb,mumu_busiest_gpu_engine_percent,mumu_above_normal,mumu_instance,mumu_fps_cap,mumu_dynamic_fps,ac_power,windows_ac_best,mumu_vsync,mumu_vm_status,focus_at_start,target_fps,cpu_mhz,page_reads_per_sec,mumu_renderer".to_string(),
     ];
     rows[0].push_str(",disk_latency_ms,pagefile_pct,cpu_perf_pct,pages_input_sec,shared_gpu_mb,thread_id,thread_pct,vm_pid");
-    for (id,_) in &processors {rows[0].push_str(&format!(",cpu_{id}_pct"))}
-    let mut gpu_max=None::<f64>;
+    for (id, _) in &processors {
+        rows[0].push_str(&format!(",cpu_{id}_pct"))
+    }
+    let mut gpu_max = None::<f64>;
     for n in 1..=30 {
-
         thread::sleep(Duration::from_secs(1));
         let next = times();
         let cpu = prev.zip(next).and_then(|((i, t), (j, v))| {
@@ -511,7 +523,7 @@ pub fn probe(
             Some(pct.round() as u32)
         });
         prev = next;
-        let mut per_cpu=vec![String::new();processors.len()];
+        let mut per_cpu = vec![String::new(); processors.len()];
         let mut gpu_ready = false;
         let mut busiest = None::<(u32, usize)>;
         let mut busy = None;
@@ -551,10 +563,12 @@ pub fn probe(
                 busiest = processors
                     .iter()
                     .enumerate()
-                    .filter_map(|(i,&(id, h))| read_value(h).map(|v| {
-                        per_cpu[i]=format!("{v:.1}");
-                        (v.round() as u32, id)
-                    }))
+                    .filter_map(|(i, &(id, h))| {
+                        read_value(h).map(|v| {
+                            per_cpu[i] = format!("{v:.1}");
+                            (v.round() as u32, id)
+                        })
+                    })
                     .max();
                 if let Some((pct, _)) = busiest {
                     peak_logical = Some(pct.max(peak_logical.unwrap_or_default()));
@@ -571,12 +585,25 @@ pub fn probe(
             .as_mut()
             .map(|m| m.sample(next.map(|t| t.1), gpu_ready))
             .unwrap_or_default();
-        if let Some(chart)=rx.try_iter().last(){plot(chart)}
-        let thread=if n%3==0 {vm.as_mut().and_then(|m|m.busiest())}else{None};
-        let advanced=unsafe{extra.extended(gpu_ready)};
-        let show=|v:Option<f64>| v.map(|x|format!("{x:.1}")).unwrap_or_else(||"—".into());
-        if let Some(g)=sample.gpu {gpu_max=Some(gpu_max.unwrap_or_default().max(g))}
-        progress(&format!("Замер {n}/30   ·   ЦП {}%   ·   GPU MuMu {}%   ·   свободно {} МБ",show(cpu.map(f64::from)),show(sample.gpu),show(free.map(|v|v as f64))));
+        if let Some(chart) = rx.try_iter().last() {
+            plot(chart)
+        }
+        let thread = if n % 3 == 0 {
+            vm.as_mut().and_then(|m| m.busiest())
+        } else {
+            None
+        };
+        let advanced = unsafe { extra.extended(gpu_ready) };
+        let show = |v: Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or_else(|| "—".into());
+        if let Some(g) = sample.gpu {
+            gpu_max = Some(gpu_max.unwrap_or_default().max(g))
+        }
+        progress(&format!(
+            "Замер {n}/30   ·   ЦП {}%   ·   GPU MuMu {}%   ·   свободно {} МБ",
+            show(cpu.map(f64::from)),
+            show(sample.gpu),
+            show(free.map(|v| v as f64))
+        ));
         let (ac, best) = crate::power::win::status();
         if ac != Some(true) {
             trial = None;
@@ -595,11 +622,18 @@ pub fn probe(
             bit(ac),
             bit(best), bit(sync),u8::from(focus),host.fields()
         ));
-        let row=rows.last_mut().unwrap();
-        row.push_str(&format!(",{advanced},{},{},{},{}",sample.shared.map(|v|format!("{v:.1}")).unwrap_or_default(),
-            thread.map(|v|v.0.to_string()).unwrap_or_default(),thread.map(|v|format!("{:.1}",v.1)).unwrap_or_default(),
-            vm.as_ref().map(|m|m.pid.to_string()).unwrap_or_default()));
-        for value in per_cpu {row.push(',');row.push_str(&value)}
+        let row = rows.last_mut().unwrap();
+        row.push_str(&format!(
+            ",{advanced},{},{},{},{}",
+            sample.shared.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            thread.map(|v| v.0.to_string()).unwrap_or_default(),
+            thread.map(|v| format!("{:.1}", v.1)).unwrap_or_default(),
+            vm.as_ref().map(|m| m.pid.to_string()).unwrap_or_default()
+        ));
+        for value in per_cpu {
+            row.push(',');
+            row.push_str(&value)
+        }
     }
     if q != 0 {
         unsafe {
@@ -608,10 +642,12 @@ pub fn probe(
     }
     let dir = root()?;
     let frames = android.join().unwrap_or_default();
-    let display=display.join().unwrap_or_else(|_|"Ошибка потока ETW".into());
+    let display = display
+        .join()
+        .unwrap_or_else(|_| "Ошибка потока ETW".into());
     measured(&frames);
-    let mut final_chart=frames.chart();
-    final_chart.recent=None;
+    let mut final_chart = frames.chart();
+    final_chart.recent = None;
     plot(final_chart);
     let cpu = if count == 0 {
         "н/д".into()
@@ -639,7 +675,9 @@ pub fn probe(
         None => "Лимит MuMu неизвестен".into(),
     };
     let mut detail = frames.detail().unwrap_or_default();
-    if frames.interrupted {detail.push_str("Слой сменился или остановился. Автоподбор для этого замера выключен.\r\n");}
+    if frames.interrupted {
+        detail.push_str("Слой сменился или остановился. Автоподбор для этого замера выключен.\r\n");
+    }
     let switch = |v: Option<bool>| match v {
         Some(true) => "вкл.",
         Some(false) => "выкл.",
@@ -653,15 +691,24 @@ pub fn probe(
     let comparison = trial.and_then(|t| t.save(&dir, &frames));
     let comparison_text =
         comparison.unwrap_or("Для автоподбора нет сопоставимых данных. Настройки не изменены.");
-    let backend=if vm.as_ref().is_some_and(|v|v.nem){"NEM · гипервизор Windows, возможна потеря производительности"}else{"не подтверждён"};
-    let gpu=gpu_max.map(|v|format!("{v:.1}%")).unwrap_or_else(||format!("н/д ({vm_status}, счётчик GPU или PID недоступен)"));
+    let backend = if vm.as_ref().is_some_and(|v| v.nem) {
+        "NEM · гипервизор Windows, возможна потеря производительности"
+    } else {
+        "не подтверждён"
+    };
+    let gpu = gpu_max
+        .map(|v| format!("{v:.1}%"))
+        .unwrap_or_else(|| format!("н/д ({vm_status}, счётчик GPU или PID недоступен)"));
     detail.push_str(&format!("GPU MuMu, пик движка {gpu} · ВМ {vm_status} · режим {backend}\r\nТемпературы и частота GPU недоступны без датчиков производителя.\r\n"));
     let report=format!("RuiLaunch · MuMu № {instance_id} · графика {graphics} · 30 с · цель {target} FPS\r\n{rendered}\r\n{detail}{comparison_text}\r\n{cap_text} · VSync {} · динамический FPS {}\r\nЦП {cpu} · {logical} · пик диска {d}\r\n{}",
         switch(sync),switch(observed_dynamic),crate::stability::report(&hosts));
     fs::create_dir_all(&dir).map_err(|_| "Не удалось создать папку отчётов.")?;
     for (name, data) in [
         ("frames.csv", frames.csv()),
-        ("result.txt",format!("{report}Вывод окна MuMu (ETW) · {display}\r\n")),
+        (
+            "result.txt",
+            format!("{report}Вывод окна MuMu (ETW) · {display}\r\n"),
+        ),
         ("load.csv", rows.join("\r\n")),
     ] {
         let path = dir.join(name);
@@ -983,7 +1030,7 @@ fn try_priority(handle: &std::os::windows::io::OwnedHandle) -> Option<Priority> 
     let guard = Priority(copy.into_raw_handle() as isize);
     guard.active().then_some(guard)
 }
-pub fn focus(m: Exe,auto:bool) -> Res<Focus> {
+pub fn focus(m: Exe, auto: bool) -> Res<Focus> {
     let ids = crate::core::session(&m)?;
     let vm = ids.vm.and_then(|pid| qos::verified(&m, pid, None));
     let player = ids
@@ -1008,9 +1055,12 @@ pub fn focus(m: Exe,auto:bool) -> Res<Focus> {
             }
         }
     }
-    let power = root().ok().filter(|dir|!auto||experiment::use_best(&m,dir)).map(|dir| {
-        crate::power::Boost::start(crate::power::win::Windows, dir.join("power-ac.txt"))
-    });
+    let power = root()
+        .ok()
+        .filter(|dir| !auto || experiment::use_best(&m, dir))
+        .map(|dir| {
+            crate::power::Boost::start(crate::power::win::Windows, dir.join("power-ac.txt"))
+        });
     Ok(Focus {
         monitor: None,
         power,

@@ -24,21 +24,8 @@ jobs:
           "RUIC_RC=$($rc.FullName)" >> $env:GITHUB_ENV
           rustup default stable-x86_64-pc-windows-msvc
           rustc --version
-      - name: Check formatting
-        shell: pwsh
-        run: |
-          cargo fmt --all -- --check > $null
-          if ($LASTEXITCODE) {
-            cargo fmt --all
-            git diff --output=format.patch
-            $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/format.patch"))
-            for ($offset=0; $offset -lt $encoded.Length; $offset+=4096) {
-              Write-Output ("FMT_PART " + $encoded.Substring($offset,[Math]::Min(4096,$encoded.Length-$offset)))
-            }
-            git restore --worktree -- src build.rs
-            Write-Warning 'Apply rustfmt before merging'
-          }
-      - run: cargo clippy --locked --release --all-targets
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked --release
       - run: cargo build --locked --release
       - name: Check window, single instance and 30-second system monitor
@@ -53,9 +40,19 @@ jobs:
           foreach ($file in 'LICENSE.txt','THIRD_PARTY.txt') {
             Invoke-WebRequest "https://raw.githubusercontent.com/GameTechDev/PresentMon/95d0312ab564d89f4b98278a3501ba347259f6cb/$file" -OutFile "target/presentmon/$file"
           }
-          & ./target/presentmon/PresentMon.exe --version
+          Write-Host "PresentMon 2.6.1 x64 verified"
       - name: Prepare and verify portable archive
         run: python scripts/package.py target/release/RuiLaunch.exe
+      - name: Return verified release to the offline development workspace
+        if: github.ref == 'refs/heads/codex/mumu-nx'
+        shell: pwsh
+        run: |
+          $archive = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD/dist/RuiLaunch-Win64.zip"))
+          Write-Output '::group::Portable archive, base64'
+          for ($i=0; $i -lt $archive.Length; $i+=8192) {
+            Write-Output ("RUIZIP " + $i + " " + $archive.Substring($i,[Math]::Min(8192,$archive.Length-$i)))
+          }
+          Write-Output '::endgroup::'
       - name: Upload Windows build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

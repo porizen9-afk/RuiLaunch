@@ -170,7 +170,7 @@ fn partial_change_rolled_back() {
         identity: "a".into(),
     };
     let mut profile = plan(4, 7580, false, 60, Mode::Steady);
-    profile.resolution = Some((1280,720,240));
+    profile.resolution = Some((1280, 720, 240));
     let result = optimize(&v, profile, &b).unwrap();
     assert!(!result.contains("1280"));
     let actual = read(&v).unwrap();
@@ -731,15 +731,31 @@ fn learns_only_with_matching_measurements_and_restores() {
 fn keep_actual_display_and_accept_nx_vm_pid() {
     let v = vm();
     let dir = folder("nx_display");
-    let store = Store {file: dir.0.join("original.json"), identity:"m".into()};
-    optimize(&v, plan(6,7561,false,60,Mode::Auto), &store).unwrap();
-    v.cfg.borrow_mut()[W]=json!("1600.000000");
-    v.cfg.borrow_mut()[H]=json!("900.000000");
-    for mode in [Mode::Auto,Mode::Steady,Mode::Eco,Mode::Stable60,Mode::Quality,Mode::Turbo] {
-        let p=plan(6,7561,false,60,mode);
+    let store = Store {
+        file: dir.0.join("original.json"),
+        identity: "m".into(),
+    };
+    optimize(&v, plan(6, 7561, false, 60, Mode::Auto), &store).unwrap();
+    v.cfg.borrow_mut()[W] = json!("1600.000000");
+    v.cfg.borrow_mut()[H] = json!("900.000000");
+    for mode in [
+        Mode::Auto,
+        Mode::Steady,
+        Mode::Eco,
+        Mode::Stable60,
+        Mode::Quality,
+        Mode::Turbo,
+    ] {
+        let p = plan(6, 7561, false, 60, mode);
         assert!(p.resolution.is_none());
-        optimize(&v,p,&store).unwrap();
-        assert_eq!(read(&v).unwrap()[W],"1600.000000");
+        optimize(&v, p, &store).unwrap();
+        assert_eq!(read(&v).unwrap()[W], "1600.000000");
     }
-    assert_eq!(vm_pid(&json!({"index":0,"is_process_started":true,"vm_pid":19,"pid":25}),Instance::Main),Some(19));
+    assert_eq!(
+        vm_pid(
+            &json!({"index":0,"is_process_started":true,"vm_pid":19,"pid":25}),
+            Instance::Main
+        ),
+        Some(19)
+    );
 }

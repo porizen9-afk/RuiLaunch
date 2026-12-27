@@ -324,21 +324,57 @@ impl Canvas {
             DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
         );
         self.banner(a.instance.get());
-        let c=a.chart.borrow();
-        if let Some(avg)=c.mean {
-            self.panel(302,61,372,153,12,0x191c24);
-            let now=c.recent.map(|n|format!("Сейчас {n:.1}")).unwrap_or_else(||"Итог".into());
-            self.text(&format!("Android  /  {now}  ·  среднее {avg:.1} FPS"),315,66,351,26,15,700,WHITE);
-            self.text(&c.lows(),315,91,352,21,13,500,MINT);
-            self.fill(316,115,342,58,0x10131a);
-            for (i,&ms) in c.bars.iter().enumerate() {
-                let x=316+(i*342/c.bars.len()) as i32;
-                let w=(((i+1)*342/c.bars.len()) as i32+316-x-1).max(1);
-                let high=(ms.min(67.)*0.85).ceil() as i32;
-                self.fill(x,173-high,w,high.max(1),if ms>=50.{RED}else if ms>=25.{0xffb55e}else{MINT});
+        let c = a.chart.borrow();
+        if let Some(avg) = c.mean {
+            self.panel(302, 61, 372, 153, 12, 0x191c24);
+            let now = c
+                .recent
+                .map(|n| format!("Сейчас {n:.1}"))
+                .unwrap_or_else(|| "Итог".into());
+            self.text(
+                &format!("Android  /  {now}  ·  среднее {avg:.1} FPS"),
+                315,
+                66,
+                351,
+                26,
+                15,
+                700,
+                WHITE,
+            );
+            self.text(&c.lows(), 315, 91, 352, 21, 13, 500, MINT);
+            self.fill(316, 115, 342, 58, 0x10131a);
+            for (i, &ms) in c.bars.iter().enumerate() {
+                let x = 316 + (i * 342 / c.bars.len()) as i32;
+                let w = (((i + 1) * 342 / c.bars.len()) as i32 + 316 - x - 1).max(1);
+                let high = (ms.min(67.) * 0.85).ceil() as i32;
+                self.fill(
+                    x,
+                    173 - high,
+                    w,
+                    high.max(1),
+                    if ms >= 50. {
+                        RED
+                    } else if ms >= 25. {
+                        0xffb55e
+                    } else {
+                        MINT
+                    },
+                );
             }
-            self.fill(316,159,342,1,0x626979);
-            self.text(&format!("Кадр, мс   /   пик {:.1}   ·   ≥50 мс  ×{}",c.peak,c.stalls),315,177,351,27,14,500,WHITE);
+            self.fill(316, 159, 342, 1, 0x626979);
+            self.text(
+                &format!(
+                    "Кадр, мс   /   пик {:.1}   ·   ≥50 мс  ×{}",
+                    c.peak, c.stalls
+                ),
+                315,
+                177,
+                351,
+                27,
+                14,
+                500,
+                WHITE,
+            );
         }
         let p = sys.profile;
         let enabled = a.focus.borrow().is_some();
@@ -392,7 +428,11 @@ impl Canvas {
                 517,
                 157,
                 "Ресурсы MuMu",
-                if matches!(p.mode,Mode::Custom|Mode::Quality) {"Как в MuMu".into()} else {format!("{} ядра · {} ГБ", p.cores, p.gb)},
+                if matches!(p.mode, Mode::Custom | Mode::Quality) {
+                    "Как в MuMu".into()
+                } else {
+                    format!("{} ядра · {} ГБ", p.cores, p.gb)
+                },
             ),
         ] {
             self.panel(x, 265, w, 76, 10, PANEL);
@@ -461,7 +501,11 @@ impl Canvas {
             };
             self.text(&format!("Цель · {kind}"), 15, 8, 145, 22, 14, 600, color);
             self.text(
-                &if a.mode.get()==Mode::Custom { "MuMu".into() } else {format!("{} FPS", a.system.borrow().profile.fps)},
+                &if a.mode.get() == Mode::Custom {
+                    "MuMu".into()
+                } else {
+                    format!("{} FPS", a.system.borrow().profile.fps)
+                },
                 15,
                 28,
                 119,
@@ -476,7 +520,7 @@ impl Canvas {
             }
             return;
         }
-        if primary || id == 102 || id == 101 || id == 109 || id == 111 || id==113 || down {
+        if primary || id == 102 || id == 101 || id == 109 || id == 111 || id == 113 || down {
             self.panel(
                 0,
                 0,
@@ -502,7 +546,7 @@ impl Canvas {
             0x818a99
         } else if primary {
             0x141418
-        } else if matches!(id,101|102) {
+        } else if matches!(id, 101 | 102) {
             WHITE
         } else {
             DIM
@@ -665,8 +709,8 @@ impl App {
             });
             return;
         }
-        if id == 106 || id==113 {
-            let auto=id==113;
+        if id == 106 || id == 113 {
+            let auto = id == 113;
             if auto && (self.focus.borrow().is_some() || MessageBoxW(hwnd,
                 wide("Оставьте игру открытой в одной сцене. Два замера по 30 секунд сравнят обычное и максимальное питание от сети. В конце верну режим Windows. Начать?").as_ptr(),
                 wide("Автотест питания • 60 FPS").as_ptr(), MB_YESNO|MB_ICONQUESTION)!=IDYES) {return}
@@ -682,11 +726,19 @@ impl App {
             self.lock(hwnd, true);
             SetTimer(hwnd, 1, 150, None);
             std::thread::spawn(move || {
-                let note=|s:&str| {let _=tx.send(Status::Progress(s.into()));};
-                let draw=|c| {let _=tx.send(Status::Plot(c));};
-                let result=if auto {
-                    selected.ok_or_else(||"Выберите путь MuMu.".to_string()).and_then(|path|platform::experiment::compare(path,instance,note,draw))
-                }else{platform::probe(selected,instance,focus,target,note,draw,|_|{})};
+                let note = |s: &str| {
+                    let _ = tx.send(Status::Progress(s.into()));
+                };
+                let draw = |c| {
+                    let _ = tx.send(Status::Plot(c));
+                };
+                let result = if auto {
+                    selected
+                        .ok_or_else(|| "Выберите путь MuMu.".to_string())
+                        .and_then(|path| platform::experiment::compare(path, instance, note, draw))
+                } else {
+                    platform::probe(selected, instance, focus, target, note, draw, |_| {})
+                };
                 let _ = tx.send(Status::Done(result.map(|message| Outcome {
                     message,
                     game_ready: false,
@@ -773,7 +825,7 @@ impl App {
                     let _ = tx.send(Status::Progress(
                         "Проверяю процесс игры и приоритет MuMu…".into(),
                     ));
-                    let guard = platform::focus(manager,profile.mode==Mode::Auto)
+                    let guard = platform::focus(manager, profile.mode == Mode::Auto)
                         .map_err(|e| format!("Игра запущена без фокуса. {e}"))?;
                     Ok(Status::Focused(guard, out.message))
                 } else {
@@ -794,7 +846,7 @@ impl App {
                 Ok(Status::Progress(s)) => self.note(hwnd, s, MINT),
                 Ok(Status::Plot(c)) => {
                     self.chart.replace(c);
-                    InvalidateRect(hwnd,null(),0);
+                    InvalidateRect(hwnd, null(), 0);
                 }
                 done => {
                     KillTimer(hwnd, 1);
@@ -819,7 +871,8 @@ impl App {
                                     }
                                     Ok(()) => self.note(
                                         hwnd,
-                                        "APK привязан. Теперь нажмите «Оптимизировать и играть».".into(),
+                                        "APK привязан. Теперь нажмите «Оптимизировать и играть»."
+                                            .into(),
                                         MINT,
                                     ),
                                     Err(e) => self.note(hwnd, e, RED),

@@ -97,7 +97,14 @@ pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Prof
         Mode::Turbo => 90,
     };
     let resolution = match mode {
-        Mode::Auto | Mode::Turbo | Mode::Native | Mode::Steady | Mode::Stable60 | Mode::Quality | Mode::Custom | Mode::Eco => None,
+        Mode::Auto
+        | Mode::Turbo
+        | Mode::Native
+        | Mode::Steady
+        | Mode::Stable60
+        | Mode::Quality
+        | Mode::Custom
+        | Mode::Eco => None,
         Mode::Fast => Some((1280, 720, 240)),
         Mode::Balanced => Some((1152, 648, 216)),
     };
@@ -112,7 +119,11 @@ pub fn plan(cores: u32, ram_mb: u64, battery: bool, hz: u32, mode: Mode) -> Prof
             _ => None,
         },
         fps,
-        cores: if mode != Mode::Eco && cores >= 6 && !low { 4 } else { 2 },
+        cores: if mode != Mode::Eco && cores >= 6 && !low {
+            4
+        } else {
+            2
+        },
         gb: if low {
             2
         } else if ram_mb >= 11500 {
@@ -183,7 +194,9 @@ pub fn parse(raw: &[u8], instance: Instance) -> Res<Value> {
     let s = if raw.starts_with(&[0xff, 0xfe]) {
         unicode = String::from_utf16_lossy(
             &raw[2..]
-                .as_chunks::<2>().0.iter()
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| u16::from_le_bytes([p[0], p[1]]))
                 .collect::<Vec<_>>(),
         );
@@ -270,10 +283,10 @@ fn read(m: &impl Manager) -> Res<Values> {
     }
     Ok(out)
 }
-pub fn profile_key(m:&impl Manager)->Res<Value>{
-    let settings=read(m)?;
-    if KEYS.iter().any(|key|!settings.contains_key(*key)){
-        return Err("Для сравнения нужна полная конфигурация MuMu.".into())
+pub fn profile_key(m: &impl Manager) -> Res<Value> {
+    let settings = read(m)?;
+    if KEYS.iter().any(|key| !settings.contains_key(*key)) {
+        return Err("Для сравнения нужна полная конфигурация MuMu.".into());
     }
     Ok(json!(settings))
 }
@@ -442,9 +455,17 @@ fn optimize(m: &impl Manager, p: Profile, b: &Store) -> Res<String> {
 }
 fn managed_display(v: &Values) -> bool {
     v.get(MODE).is_some_and(|s| s == "custom")
-        && [("960", "540", "180"), ("1280", "720", "240"), ("1152", "648", "216")]
-            .iter().any(|&(w,h,d)| [(W,w),(H,h),(DPI,d)].iter()
-                .all(|&(key, n)| v.get(key).is_some_and(|a| same(a,n))))
+        && [
+            ("960", "540", "180"),
+            ("1280", "720", "240"),
+            ("1152", "648", "216"),
+        ]
+        .iter()
+        .any(|&(w, h, d)| {
+            [(W, w), (H, h), (DPI, d)]
+                .iter()
+                .all(|&(key, n)| v.get(key).is_some_and(|a| same(a, n)))
+        })
 }
 fn apply_profile(m: &impl Manager, p: Profile, b: &Store, old: Values) -> Res<String> {
     if p.mode == Mode::Custom {
@@ -609,9 +630,9 @@ pub fn vm_pid(v: &Value, instance: Instance) -> Option<u32> {
     {
         return None;
     }
-    ["headless_pid", "vm_pid", "vmm_pid"].iter().find_map(|k| {
-        field(v,k)?.parse::<u32>().ok().filter(|pid| *pid > 0)
-    })
+    ["headless_pid", "vm_pid", "vmm_pid"]
+        .iter()
+        .find_map(|k| field(v, k)?.parse::<u32>().ok().filter(|pid| *pid > 0))
 }
 fn game_file(instance: Instance) -> String {
     format!("game-{}.txt", instance.id())
@@ -809,8 +830,9 @@ pub fn run(
         progress("Сохраняю профиль, применяю и проверяю параметры…");
         let mut selected = p;
         let current = read(m)?;
-        let learned =
-            action == Action::Focus && p.mode == Mode::Auto && pace::prefer_unsynced(root, path, m, p, &store, &current);
+        let learned = action == Action::Focus
+            && p.mode == Mode::Auto
+            && pace::prefer_unsynced(root, path, m, p, &store, &current);
         if learned {
             selected.vsync = Some(false);
         }
